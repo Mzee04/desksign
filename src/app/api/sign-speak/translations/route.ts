@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { enforceRateLimit } from "@/lib/rate-limit";
 import {
   createSignTranslation,
   SignSpeakApiError,
@@ -8,6 +9,8 @@ import {
 import type { SignSpeakRecognitionModel, VenueId } from "@/lib/types";
 
 export async function POST(request: Request) {
+  const limited = enforceRateLimit(request, "translations");
+  if (limited) return limited;
   try {
     const contentType = request.headers.get("content-type") || "";
 
@@ -43,6 +46,21 @@ export async function POST(request: Request) {
       fileId?: string;
       hint?: string;
     };
+
+    if (body.url !== undefined) {
+      let parsed: URL | null = null;
+      try {
+        parsed = new URL(String(body.url));
+      } catch {
+        parsed = null;
+      }
+      if (!parsed || parsed.protocol !== "https:" || String(body.url).length > 2048) {
+        return NextResponse.json(
+          { error: { code: "invalid_url", message: "'url' must be an https link of at most 2,048 characters." } },
+          { status: 400 }
+        );
+      }
+    }
 
     const input = body.fileId
       ? { file_id: body.fileId }

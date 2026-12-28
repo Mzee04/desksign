@@ -239,7 +239,7 @@ export const VENUE_PACKS: Record<VenueId, VenuePack> = {
         shortLabel: "Connect Medical VRI Now",
         category: "action",
         englishText:
-          "Let us connect a certified medical interpreter right now so every medical detail is 100% accurate.",
+          "Let us connect a certified medical interpreter right now so every medical detail is interpreted accurately.",
         aslGloss: "LET US CONNECT CERTIFIED MEDICAL INTERPRETER NOW SO MEDICAL DETAIL 100% ACCURATE.",
         durationSec: 5.2,
       },

@@ -381,6 +381,7 @@ export function KioskApp() {
   const speakConfirmedText = useCallback(
     async (text: string) => {
       setSpeechNotice(null);
+      let liveFailure: string | null = null;
       if (apiStatus?.liveConfigured) {
         try {
           const res = await fetch("/api/sign-speak/speech", {
@@ -397,8 +398,15 @@ export function KioskApp() {
             setSpeechNotice("Voiced via Sign-Speak /v1/audio/speech");
             return;
           }
+          const err = (await res.json().catch(() => ({}))) as {
+            error?: { code?: string; message?: string };
+          };
+          liveFailure =
+            err.error?.code === "insufficient_credits"
+              ? "Sign-Speak speech unavailable: the account has no API credits left."
+              : `Sign-Speak speech unavailable (${err.error?.message || `HTTP ${res.status}`}).`;
         } catch {
-          // Fall back to browser TTS below
+          liveFailure = "Sign-Speak speech unavailable (network error).";
         }
       }
 
@@ -409,14 +417,20 @@ export function KioskApp() {
           utter.rate = 0.98;
           window.speechSynthesis.speak(utter);
           setSpeechNotice(
-            "Sample Replay · Browser TTS (set SIGN_SPEAK_API_KEY for /v1/audio/speech)"
+            liveFailure
+              ? `${liveFailure} Read aloud with the browser's voice instead.`
+              : "Sample Replay · Browser TTS (set SIGN_SPEAK_API_KEY for /v1/audio/speech)"
           );
           return;
         } catch {
           // Headless or muted browser
         }
       }
-      setSpeechNotice("Confirmed & displayed on Staff screen");
+      setSpeechNotice(
+        liveFailure
+          ? `${liveFailure} Shown as text on the Staff screen.`
+          : "Confirmed & displayed on Staff screen"
+      );
     },
     [apiStatus?.liveConfigured]
   );
@@ -467,6 +481,22 @@ export function KioskApp() {
 
     // Path 2: Live REST /v1/sign/generations (cached server-side)
     if (apiStatus?.liveConfigured) {
+      const showCaptionFallback = (reason: string) => {
+        setActiveStaffReplay({
+          id: turnId,
+          englishText: prompt.englishText,
+          aslGloss: prompt.aslGloss,
+          durationSec: prompt.durationSec,
+          source: "sample-replay",
+          statusLabel: `${reason} Showing captions instead.`,
+          startedAt: Date.now(),
+        });
+      };
+      const failureReason = (status: number, code?: string, message?: string) =>
+        code === "insufficient_credits"
+          ? "Sign-Speak avatar unavailable: the account has no API credits left."
+          : `Sign-Speak avatar unavailable (${message || `HTTP ${status}`}).`;
+
       setActiveStaffReplay({
         id: turnId,
         englishText: prompt.englishText,
@@ -486,27 +516,58 @@ export function KioskApp() {
             text: prompt.englishText,
           }),
         });
-        if (res.ok) {
-          const data = (await res.json()) as {
-            cached: boolean;
-            generation: { id?: string; status?: string; output?: { url?: string } | null };
+        type Generation = {
+          id?: string;
+          status?: string;
+          output?: { url?: string } | null;
+          error?: { message?: string } | null;
+        };
+        if (!res.ok) {
+          const err = (await res.json().catch(() => ({}))) as {
+            error?: { code?: string; message?: string };
           };
-          const videoUrl = data.generation?.output?.url ?? null;
-          setActiveStaffReplay({
-            id: turnId,
-            englishText: prompt.englishText,
-            aslGloss: prompt.aslGloss,
-            durationSec: prompt.durationSec,
-            source: "live-rest",
-            videoUrl,
-            statusLabel: data.cached
-              ? "LIVE · Pre-cached slg.3.md avatar prompt"
-              : `LIVE · slg.3.md job ${data.generation?.id ?? "queued"} (${data.generation?.status ?? "queued"})`,
-            startedAt: Date.now(),
-          });
+          showCaptionFallback(failureReason(res.status, err.error?.code, err.error?.message));
+        } else {
+          const data = (await res.json()) as { cached: boolean; generation: Generation };
+          let gen = data.generation ?? {};
+          // Jobs are asynchronous (202 queued): poll until the avatar video is ready.
+          const deadline = Date.now() + 90_000;
+          while (
+            !gen.output?.url &&
+            gen.id &&
+            gen.status !== "failed" &&
+            gen.status !== "canceled" &&
+            Date.now() < deadline
+          ) {
+            await new Promise((r) => window.setTimeout(r, 2000));
+            const poll = await fetch(`/api/sign-speak/generations/${encodeURIComponent(gen.id)}`);
+            if (!poll.ok) break;
+            gen = (await poll.json()) as Generation;
+          }
+          const videoUrl = gen.output?.url ?? null;
+          if (videoUrl) {
+            setActiveStaffReplay({
+              id: turnId,
+              englishText: prompt.englishText,
+              aslGloss: prompt.aslGloss,
+              durationSec: prompt.durationSec,
+              source: "live-rest",
+              videoUrl,
+              statusLabel: data.cached
+                ? "LIVE · Pre-cached slg.3.md avatar prompt"
+                : "LIVE · slg.3.md avatar prompt",
+              startedAt: Date.now(),
+            });
+          } else {
+            showCaptionFallback(
+              gen.status === "failed"
+                ? `Sign-Speak avatar generation failed${gen.error?.message ? ` (${gen.error.message})` : ""}.`
+                : "Sign-Speak avatar video was not ready in time."
+            );
+          }
         }
       } catch {
-        // Keep caption visible even if network fails
+        showCaptionFallback("Sign-Speak avatar unavailable (network error).");
       }
       setGate((prev) => ({
         ...prev,
@@ -565,7 +626,7 @@ export function KioskApp() {
       shortLabel: "Custom Staff Reply",
       category: "info",
       englishText: text,
-      aslGloss: "LIVE STAFF CAPTION + SLG.3.MD AVATAR QUEUE",
+      aslGloss: "",
       durationSec: Math.max(3, Math.min(8, Math.ceil(text.split(/\s+/).length / 2.2))),
     });
   };
@@ -708,14 +769,19 @@ export function KioskApp() {
                     playsInline
                     className="h-44 w-full object-cover"
                   />
-                  <div className="absolute bottom-2 left-2 rounded-md bg-black/75 px-2.5 py-1 text-xs text-slate-200">
+                  <div
+                    role="status"
+                    className={`absolute bottom-2 left-2 right-2 rounded-md bg-black/75 px-2.5 py-1 text-xs ${
+                      rtStatus === "error" ? "text-rose-200" : "text-slate-200"
+                    }`}
+                  >
                     {rtDetail || rtStatus}
                     {rtQueuePos ? ` · Queue #${rtQueuePos}` : ""}
                     {rtUsageSec > 0 ? ` · ${rtUsageSec.toFixed(1)}s billed` : ""}
                   </div>
                 </div>
-                {liveError && (
-                  <p className="text-xs text-rose-400">Error: {liveError}</p>
+                {liveError && liveError !== rtDetail && (
+                  <p role="alert" className="text-xs text-rose-300">Error: {liveError}</p>
                 )}
                 <div className="flex flex-wrap gap-2">
                   <button
@@ -789,7 +855,7 @@ export function KioskApp() {
           </div>
 
           {activeStaffReplay ? (
-            <div className="mt-3 space-y-3">
+            <div className="mt-3 space-y-3" aria-live="polite">
               {activeStaffReplay.source === "live-webrtc" ? (
                 <video
                   ref={remoteAvatarVideoRef}
@@ -877,7 +943,7 @@ export function KioskApp() {
                 )}
               </div>
             ) : (
-              <span className="text-xs text-slate-500">
+              <span className="text-xs text-slate-400">
                 Nothing is voiced until you tap Confirm
               </span>
             )}
@@ -890,7 +956,7 @@ export function KioskApp() {
                 toggle <strong>Live iris.5.glimpse WebRTC</strong> to sign with your camera.
               </p>
               {speechNotice && (
-                <p className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-medium text-emerald-300">
+                <p role="status" className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-medium text-emerald-300">
                   <Volume2 className="h-3.5 w-3.5" />
                   {speechNotice}
                 </p>
@@ -930,7 +996,7 @@ export function KioskApp() {
                       ? "Review or edit before voicing to front-desk staff:"
                       : "Recognizing signing live (waiting for final utterance)…"}
                   </span>
-                  <span className="text-slate-500">Private to Deaf guest</span>
+                  <span className="text-slate-400">Private to Deaf guest</span>
                 </label>
                 <textarea
                   id="confirm-caption-input"
@@ -1046,17 +1112,22 @@ export function KioskApp() {
             <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
               Confirmed Desk Transcript
             </span>
-            <span className="text-[11px] text-slate-500">
+            <span className="text-[11px] text-slate-400">
               {gate.spokenCount} voiced · {gate.discardedCount} discarded privately
             </span>
           </div>
 
           {gate.history.length === 0 ? (
-            <div className="flex flex-1 items-center justify-center text-center text-sm text-slate-500">
+            <div className="flex flex-1 items-center justify-center text-center text-sm text-slate-400">
               Only confirmed Deaf guest messages appear here. Staff never sees unconfirmed drafts.
             </div>
           ) : (
-            <div className="max-h-[260px] space-y-2.5 overflow-y-auto pr-1">
+            <div
+              className="max-h-[260px] space-y-2.5 overflow-y-auto pr-1"
+              role="log"
+              aria-live="polite"
+              aria-label="Confirmed desk transcript"
+            >
               {gate.history.map((turn) => (
                 <div
                   key={turn.id}
@@ -1146,7 +1217,8 @@ export function KioskApp() {
             value={staffReplyInput}
             onChange={(e) => setStaffReplyInput(e.target.value)}
             placeholder="Type a custom staff reply to send as ASL + captions…"
-            className="min-h-[44px] flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3.5 text-sm text-white placeholder:text-slate-500 focus:border-indigo-400 focus:outline-none"
+            aria-label="Custom staff reply"
+            className="min-h-[44px] flex-1 rounded-xl border border-slate-700 bg-slate-950 px-3.5 text-sm text-white placeholder:text-slate-400 focus:border-indigo-400 focus:outline-none"
           />
           <button
             type="submit"
@@ -1192,6 +1264,7 @@ export function KioskApp() {
                 key={v.id}
                 type="button"
                 onClick={() => setVenueId(v.id)}
+                aria-pressed={active}
                 className={`inline-flex items-center gap-1.5 rounded-xl px-3 py-2 text-xs font-semibold transition ${
                   active
                     ? "bg-white text-slate-950 shadow"
@@ -1218,6 +1291,8 @@ export function KioskApp() {
                 key={s}
                 type="button"
                 onClick={() => setFontScale(s)}
+                aria-pressed={fontScale === s}
+                aria-label={`Caption size ${s.toUpperCase()}`}
                 className={`rounded-lg px-2.5 py-1 font-semibold uppercase ${
                   fontScale === s
                     ? "bg-slate-800 text-white"
@@ -1244,6 +1319,7 @@ export function KioskApp() {
           <button
             type="button"
             onClick={handleToggleLive}
+            aria-pressed={liveToggleOn}
             className={`inline-flex items-center gap-1.5 rounded-xl px-3.5 py-2 text-xs font-semibold transition ${
               liveToggleOn
                 ? "bg-emerald-500 text-slate-950 shadow shadow-emerald-500/20"
@@ -1339,7 +1415,7 @@ export function KioskApp() {
       </main>
 
       {/* Honest Footer */}
-      <footer className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-900 pt-3 text-xs text-slate-500">
+      <footer className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-900 pt-3 text-xs text-slate-400">
         <span>
           DeskSign · Built for the Sign-Speak IRIS 5 Hackathon · Powered by Sign-Speak{" "}
           <code>/v1/realtime/calls</code>, <code>/v1/sign/translations</code>,{" "}

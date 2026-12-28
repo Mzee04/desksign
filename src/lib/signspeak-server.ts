@@ -56,6 +56,28 @@ export class SignSpeakApiError extends Error {
   }
 }
 
+/** Plain-language message for the kiosk, keyed by Sign-Speak's stable error code. */
+export function friendlySignSpeakMessage(status: number, code: string, upstream: string): string {
+  switch (code) {
+    case "insufficient_credits":
+      return "The Sign-Speak account has no API credits left, so live Sign-Speak features are unavailable right now. The 1-click sample scenarios still work.";
+    case "account_suspended":
+      return "The Sign-Speak account is suspended, so live Sign-Speak features are unavailable. The 1-click sample scenarios still work.";
+    case "missing_api_key":
+    case "invalid_api_key":
+      return "Sign-Speak rejected the server's API key. Check SIGN_SPEAK_API_KEY. The 1-click sample scenarios still work.";
+    case "quota_exceeded":
+      return "The Sign-Speak usage quota is used up, so live Sign-Speak features are unavailable right now. The 1-click sample scenarios still work.";
+    case "rate_limited":
+      return "Sign-Speak is receiving too many requests. Please wait a moment and try again.";
+    case "overloaded":
+      return "Sign-Speak has no capacity right now. Please try again shortly.";
+    default:
+      if (status >= 500) return "Sign-Speak had a server error. Please try again shortly.";
+      return upstream;
+  }
+}
+
 async function parseError(res: Response): Promise<SignSpeakApiError> {
   const requestId = res.headers.get("request-id");
   try {
@@ -63,10 +85,11 @@ async function parseError(res: Response): Promise<SignSpeakApiError> {
       error?: { code?: string; message?: string };
       request_id?: string;
     };
+    const code = data.error?.code || `http_${res.status}`;
     return new SignSpeakApiError(
       res.status,
-      data.error?.code || `http_${res.status}`,
-      data.error?.message || res.statusText,
+      code,
+      friendlySignSpeakMessage(res.status, code, data.error?.message || res.statusText),
       data.request_id || requestId
     );
   } catch {
@@ -275,7 +298,7 @@ export async function createOrGetSignGeneration(
     promptId?: string;
     text: string;
     avatar?: string;
-    size?: "480p" | "720p";
+    size?: "720p";
   },
   fetchImpl: typeof fetch = fetch
 ): Promise<{ cached: boolean; generation: Record<string, unknown> }> {
@@ -316,7 +339,8 @@ export async function createOrGetSignGeneration(
       model: "slg.3.md",
       input: { text: options.text },
       avatar,
-      size: options.size ?? "480p",
+      // POST /v1/sign/generations only accepts 720p today ("`slg.3.md` supports size 720p.").
+      size: "720p",
       metadata: {
         app: "desksign",
         venue: options.venueId,

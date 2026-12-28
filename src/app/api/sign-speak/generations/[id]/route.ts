@@ -11,6 +11,12 @@ export async function GET(
 ) {
   try {
     const { id } = await context.params;
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(id)) {
+      return NextResponse.json(
+        { error: { code: "invalid_id", message: "Invalid resource id." } },
+        { status: 400 }
+      );
+    }
     const data = await getSignGeneration(id);
     return NextResponse.json(data);
   } catch (err) {

@@ -1,8 +1,9 @@
 "use client";
 
-import React from "react";
+import React, { useRef } from "react";
 import { Sparkles, X } from "lucide-react";
 import type { VenuePack } from "@/lib/types";
+import { useDialogA11y } from "@/lib/use-dialog-a11y";
 
 interface HintPackDrawerProps {
   open: boolean;
@@ -11,6 +12,9 @@ interface HintPackDrawerProps {
 }
 
 export function HintPackDrawer({ open, venue, onClose }: HintPackDrawerProps) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogA11y(open, dialogRef, onClose);
+
   if (!open) return null;
 
   return (
@@ -20,7 +24,10 @@ export function HintPackDrawer({ open, venue, onClose }: HintPackDrawerProps) {
       aria-modal="true"
       aria-labelledby="hint-pack-title"
     >
-      <div className="w-full max-w-xl rounded-2xl border border-slate-700 bg-[#0d1424] shadow-2xl">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="max-h-[90vh] w-full max-w-xl overflow-y-auto outline-none rounded-2xl border border-slate-700 bg-[#0d1424] shadow-2xl">
         <div className="flex items-center justify-between border-b border-slate-800 px-6 py-4">
           <div className="flex items-center gap-2.5">
             <Sparkles className="h-5 w-5 text-sky-400" />

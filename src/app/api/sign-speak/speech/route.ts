@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { enforceRateLimit } from "@/lib/rate-limit";
 import {
   SignSpeakApiError,
   SignSpeakConfigError,
@@ -7,6 +8,8 @@ import {
 import type { SignSpeakVoice } from "@/lib/types";
 
 export async function POST(request: Request) {
+  const limited = enforceRateLimit(request, "speech");
+  if (limited) return limited;
   try {
     const body = (await request.json().catch(() => ({}))) as {
       input?: string;

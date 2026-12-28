@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { enforceRateLimit } from "@/lib/rate-limit";
 import {
   createOrGetSignGeneration,
   SignSpeakApiError,
@@ -7,13 +8,15 @@ import {
 import type { VenueId } from "@/lib/types";
 
 export async function POST(request: Request) {
+  const limited = enforceRateLimit(request, "generations");
+  if (limited) return limited;
   try {
     const body = (await request.json().catch(() => ({}))) as {
       venueId?: VenueId;
       promptId?: string;
       text?: string;
       avatar?: string;
-      size?: "480p" | "720p";
+      size?: "720p";
     };
 
     const text = body.text?.trim();

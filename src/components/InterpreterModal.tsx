@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
@@ -10,6 +10,7 @@ import {
   X,
 } from "lucide-react";
 import type { ConversationTurn, VenuePack } from "@/lib/types";
+import { useDialogA11y } from "@/lib/use-dialog-a11y";
 
 interface InterpreterModalProps {
   open: boolean;
@@ -25,7 +26,7 @@ interface InterpreterModalProps {
 const VRI_PROVIDERS = [
   {
     name: "Venue VRI Room (Default)",
-    desc: "Direct certified ASL video interpreter bridge for this desk",
+    desc: "Opens the venue's VRI room if one is configured; otherwise the Sign-Speak site",
     url: process.env.NEXT_PUBLIC_VRI_FALLBACK_URL || "https://www.sign-speak.com",
     badge: "Primary",
   },
@@ -60,6 +61,8 @@ export function InterpreterModal({
   onEndInterpreter,
 }: InterpreterModalProps) {
   const [shareSummary, setShareSummary] = useState(false);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  useDialogA11y(open, dialogRef, onClose);
 
   if (!open) return null;
 
@@ -72,7 +75,10 @@ export function InterpreterModal({
       aria-modal="true"
       aria-labelledby="vri-modal-title"
     >
-      <div className="w-full max-w-2xl rounded-2xl border border-amber-500/40 bg-[#0d1424] shadow-2xl">
+      <div
+        ref={dialogRef}
+        tabIndex={-1}
+        className="max-h-[90vh] w-full max-w-2xl overflow-y-auto outline-none rounded-2xl border border-amber-500/40 bg-[#0d1424] shadow-2xl">
         <div className="flex items-start justify-between gap-4 border-b border-slate-800 px-6 py-5">
           <div className="flex items-center gap-3">
             <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-amber-500/15 text-amber-400">
@@ -154,7 +160,7 @@ export function InterpreterModal({
                   </div>
                   <p className="mt-1 text-xs text-slate-400">{p.desc}</p>
                 </div>
-                <ExternalLink className="mt-0.5 h-4 w-4 shrink-0 text-slate-500 group-hover:text-amber-300" />
+                <ExternalLink className="mt-0.5 h-4 w-4 shrink-0 text-slate-400 group-hover:text-amber-300" />
               </a>
             ))}
           </div>

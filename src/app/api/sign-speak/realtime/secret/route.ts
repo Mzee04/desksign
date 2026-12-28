@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import { enforceRateLimit } from "@/lib/rate-limit";
 import {
   mintRealtimeClientSecret,
   SignSpeakApiError,
@@ -14,6 +15,8 @@ const ALLOWED_MODELS: SignSpeakRecognitionModel[] = [
 ];
 
 export async function POST(request: Request) {
+  const limited = enforceRateLimit(request, "secret");
+  if (limited) return limited;
   try {
     const body = (await request.json().catch(() => ({}))) as {
       venueId?: VenueId;
