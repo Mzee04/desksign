@@ -205,3 +205,54 @@ describe("Confirm gate and session guards", () => {
     expect(stopped).toEqual(["video", "audio"]);
   });
 });
+
+describe("Avatar generation request URL and cache key", () => {
+  beforeEach(() => {
+    clearPromptCache();
+    process.env.SIGN_SPEAK_API_KEY = "s8k_sk_test_only";
+  });
+
+  it("posts to the real Sign-Speak /v1/sign/generations URL", async () => {
+    const urls: string[] = [];
+    const mockFetch = vi.fn(async (url: unknown) => {
+      urls.push(String(url));
+      return new Response(JSON.stringify({ id: "gen_url", status: "queued" }), {
+        status: 202,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    await createOrGetSignGeneration(
+      { venueId: "airport", promptId: "air-welcome", text: "Welcome" },
+      mockFetch
+    );
+    expect(urls).toEqual(["https://api.sign-speak.com/v1/sign/generations"]);
+  });
+
+  it("caches per prompt, so a different prompt is not served the first prompt's avatar", async () => {
+    let posts = 0;
+    const mockFetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
+      if (init?.method === "POST") {
+        posts += 1;
+        return new Response(JSON.stringify({ id: `gen_p${posts}`, status: "queued" }), {
+          status: 202,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return new Response(JSON.stringify({ id: "gen_p1", status: "completed" }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    }) as unknown as typeof fetch;
+    await createOrGetSignGeneration(
+      { venueId: "airport", promptId: "air-welcome", text: "Welcome" },
+      mockFetch
+    );
+    const other = await createOrGetSignGeneration(
+      { venueId: "hotel", promptId: "hot-wifi", text: "WiFi" },
+      mockFetch
+    );
+    expect(other.cached).toBe(false);
+    expect(posts).toBe(2);
+    expect(getCachedPromptCount()).toBe(2);
+  });
+});

@@ -309,7 +309,7 @@ export async function createOrGetSignGeneration(
 ): Promise<{ cached: boolean; generation: Record<string, unknown> }> {
   const avatar = options.avatar || "default-female";
   const cacheKey = options.promptId
-    ? `\${options.venueId}:\${options.promptId}:\${avatar}:\${options.text}`
+    ? `${options.venueId}:${options.promptId}:${avatar}:${options.text}`
     : null;
 
   if (cacheKey && promptGenerationCache.has(cacheKey)) {
@@ -341,7 +341,7 @@ export async function createOrGetSignGeneration(
     }
   }
 
-  const res = await fetchImpl(`\${getApiBase()}/sign/generations`, {
+  const res = await fetchImpl(`${getApiBase()}/sign/generations`, {
     method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({
