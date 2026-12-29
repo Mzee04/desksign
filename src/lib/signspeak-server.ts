@@ -218,7 +218,7 @@ export async function uploadSignVideoFile(
   // Per Sign-Speak /v1/files docs: "Send the purpose part before the file part;
   // a request with file first gets 400 before any bytes are stored."
   const form = new FormData();
-  form.append("purpose", "sign_translation");
+  form.append("purpose", "input");
   form.append("file", file, filename);
 
   const res = await fetchImpl(`${getApiBase()}/files`, {
@@ -228,7 +228,20 @@ export async function uploadSignVideoFile(
   });
 
   if (!res.ok) throw await parseError(res);
-  return (await res.json()) as { id: string; status: string };
+  let uploaded = (await res.json()) as { id: string; status: string };
+  // Uploads come back as "processing" while Sign-Speak checks the media; a
+  // translation that references a file that isn't "ready" gets 409 file_not_ready.
+  const deadline = Date.now() + 30_000;
+  while (uploaded.status === "processing" && Date.now() < deadline) {
+    await new Promise((r) => setTimeout(r, 1000));
+    const poll = await fetchImpl(`${getApiBase()}/files/${encodeURIComponent(uploaded.id)}`, {
+      method: "GET",
+      headers: authHeaders(),
+    });
+    if (!poll.ok) throw await parseError(poll);
+    uploaded = (await poll.json()) as { id: string; status: string };
+  }
+  return uploaded;
 }
 
 export async function createSignTranslation(

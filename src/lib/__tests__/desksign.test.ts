@@ -203,6 +203,8 @@ describe("Sign-Speak /v1 Server Client & WebRTC Helpers", () => {
     const keys = Array.from(capturedForm!.keys());
     expect(keys[0]).toBe("purpose");
     expect(keys[1]).toBe("file");
+    // Sign-Speak accepts only "input" or "fine_tune" as purpose.
+    expect(capturedForm!.get("purpose")).toBe("input");
 
     if (originalKey) process.env.SIGN_SPEAK_API_KEY = originalKey;
   });
