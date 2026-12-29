@@ -114,14 +114,14 @@ export const SAMPLE_SCENARIOS: SampleScenario[] = [
         delayMs: 300,
         kind: "deaf_interim",
         model: "iris.5.glimpse",
-        text: "Checking in under Muhammed...",
+        text: "Checking in under Goodness...",
         segments: [
           {
             id: "seg_hot_1",
             start: 0.0,
             end: 1.2,
             status: "tentative",
-            text: "Checking in under Muhammed...",
+            text: "Checking in under Goodness...",
           },
         ],
       },
@@ -130,14 +130,14 @@ export const SAMPLE_SCENARIOS: SampleScenario[] = [
         kind: "deaf_final",
         model: "iris.5.glimpse",
         confidence: 0.91,
-        text: "Hi, I am checking in under Muhammed. Can I get the ADA visual fire alarm and vibrating pillow shaker kit?",
+        text: "Hi, I am checking in under Goodness. Can I get the ADA visual fire alarm and vibrating pillow shaker kit?",
         segments: [
           {
             id: "seg_hot_1",
             start: 0.0,
             end: 1.7,
             status: "final",
-            text: "Hi, I am checking in under Muhammed.",
+            text: "Hi, I am checking in under Goodness.",
           },
           {
             id: "seg_hot_2",
