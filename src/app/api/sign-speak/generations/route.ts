@@ -6,6 +6,7 @@ import {
   SignSpeakConfigError,
 } from "@/lib/signspeak-server";
 import type { VenueId } from "@/lib/types";
+import { resolveGenerationText, type PromptFieldValues } from "@/lib/staff-prompts";
 
 export async function POST(request: Request) {
   const limited = enforceRateLimit(request, "generations");
@@ -17,24 +18,32 @@ export async function POST(request: Request) {
       text?: string;
       avatar?: string;
       size?: "720p";
+      fields?: PromptFieldValues;
     };
 
-    const text = body.text?.trim();
-    if (!text) {
+    // Known prompt IDs: text is looked up server-side; client-sent text is ignored.
+    const resolved = resolveGenerationText({
+      venueId: body.venueId ?? "airport",
+      promptId: body.promptId,
+      text: body.text,
+      fields: body.fields,
+    });
+    if (!resolved.ok) {
       return NextResponse.json(
-        { error: { code: "missing_text", message: "Prompt 'text' is required." } },
-        { status: 400 }
+        { error: { code: resolved.code, message: resolved.message } },
+        { status: resolved.ok ? 200 : resolved.code === "unknown_prompt" ? 404 : 400 }
       );
     }
+    const text = resolved.text;
 
     const result = await createOrGetSignGeneration({
       venueId: body.venueId ?? "airport",
-      promptId: body.promptId,
+      promptId: resolved.promptId ?? undefined,
       text,
       avatar: body.avatar,
       size: body.size,
     });
-    return NextResponse.json(result, { status: result.cached ? 200 : 202 });
+    return NextResponse.json({ ...result, text }, { status: result.cached ? 200 : 202 });
   } catch (err) {
     if (err instanceof SignSpeakConfigError) {
       return NextResponse.json(

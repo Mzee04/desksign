@@ -274,11 +274,12 @@ export async function getSignTranslation(
   return (await res.json()) as Record<string, unknown>;
 }
 
-// In-memory pre-cached staff ASL prompt generations keyed by venue:promptId:avatar
+// In-memory pre-cached staff ASL prompt generations keyed by venue:promptId:avatar:text.
+// Only the generation ID is cached. Sign-Speak output URLs are short-lived signed URLs,
+// so a fresh one is fetched with GET /v1/sign/generations/{id} on every cache hit.
 interface CachedGeneration {
   id: string;
   status: string;
-  outputUrl: string | null;
   createdAt: number;
 }
 
@@ -290,6 +291,10 @@ export function getCachedPromptCount(): number {
 
 export function clearPromptCache(): void {
   promptGenerationCache.clear();
+}
+
+function isFailedStatus(status: unknown): boolean {
+  return status === "failed" || status === "canceled" || status === "cancelled";
 }
 
 export async function createOrGetSignGeneration(
@@ -304,35 +309,39 @@ export async function createOrGetSignGeneration(
 ): Promise<{ cached: boolean; generation: Record<string, unknown> }> {
   const avatar = options.avatar || "default-female";
   const cacheKey = options.promptId
-    ? `${options.venueId}:${options.promptId}:${avatar}`
+    ? `\${options.venueId}:\${options.promptId}:\${avatar}:\${options.text}`
     : null;
 
   if (cacheKey && promptGenerationCache.has(cacheKey)) {
     const hit = promptGenerationCache.get(cacheKey)!;
-    // Refresh status if it was still queued/processing
-    if (hit.status !== "completed" || !hit.outputUrl) {
-      const latest = await getSignGeneration(hit.id, fetchImpl);
-      const output = latest.output as { url?: string } | null | undefined;
-      promptGenerationCache.set(cacheKey, {
-        id: String(latest.id ?? hit.id),
-        status: String(latest.status ?? hit.status),
-        outputUrl: output?.url ?? null,
-        createdAt: hit.createdAt,
-      });
-      return { cached: true, generation: latest };
+    let latest: Record<string, unknown> | null = null;
+    try {
+      latest = await getSignGeneration(hit.id, fetchImpl);
+    } catch (err) {
+      // Job vanished upstream: drop it and regenerate below.
+      if (err instanceof SignSpeakApiError && err.status === 404) {
+        promptGenerationCache.delete(cacheKey);
+      } else {
+        throw err;
+      }
     }
-    return {
-      cached: true,
-      generation: {
-        id: hit.id,
-        object: "sign.generation",
-        status: hit.status,
-        output: { url: hit.outputUrl },
-      },
-    };
+    if (latest) {
+      const status = String(latest.status ?? hit.status);
+      if (isFailedStatus(status)) {
+        // A failed job must not fail forever on retry: forget it and start a new one.
+        promptGenerationCache.delete(cacheKey);
+      } else {
+        promptGenerationCache.set(cacheKey, {
+          id: String(latest.id ?? hit.id),
+          status,
+          createdAt: hit.createdAt,
+        });
+        return { cached: true, generation: latest };
+      }
+    }
   }
 
-  const res = await fetchImpl(`${getApiBase()}/sign/generations`, {
+  const res = await fetchImpl(`\${getApiBase()}/sign/generations`, {
     method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
     body: JSON.stringify({
@@ -351,12 +360,10 @@ export async function createOrGetSignGeneration(
 
   if (!res.ok) throw await parseError(res);
   const data = (await res.json()) as Record<string, unknown>;
-  if (cacheKey && typeof data.id === "string") {
-    const output = data.output as { url?: string } | null | undefined;
+  if (cacheKey && typeof data.id === "string" && !isFailedStatus(data.status)) {
     promptGenerationCache.set(cacheKey, {
       id: data.id,
       status: String(data.status ?? "queued"),
-      outputUrl: output?.url ?? null,
       createdAt: Date.now(),
     });
   }

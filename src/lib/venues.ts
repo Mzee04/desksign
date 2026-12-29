@@ -34,7 +34,8 @@ export const VENUE_PACKS: Record<VenueId, VenuePack> = {
         shortLabel: "Welcome · Show ID / Pass",
         category: "greeting",
         englishText:
-          "Welcome to Gate Desk B. Please show your boarding pass or photo ID whenever you are ready.",
+          "Welcome to Gate Desk {desk}. Please show your boarding pass or photo ID whenever you are ready.",
+        fields: [{ key: "desk", label: "Desk", defaultValue: "B" }],
         aslGloss: "WELCOME GATE DESK B. PLEASE SHOW BOARDING-PASS OR PHOTO ID READY YOU.",
         durationSec: 4.5,
       },
@@ -43,7 +44,8 @@ export const VENUE_PACKS: Record<VenueId, VenuePack> = {
         shortLabel: "Rebooked · Gate B14 Ready",
         category: "action",
         englishText:
-          "Your new boarding pass for Chicago O'Hare at Gate B14 is ready. Your checked bag transfers automatically.",
+          "Your new boarding pass for {destination} at Gate {gate} is ready. Your checked bag transfers automatically.",
+        fields: [{ key: "destination", label: "Destination", defaultValue: "Chicago O'Hare" }, { key: "gate", label: "Gate", defaultValue: "B14" }],
         aslGloss: "NEW BOARDING-PASS CHICAGO O-R-D GATE B-1-4 READY. CHECKED BAG TRANSFER AUTOMATIC.",
         durationSec: 5.5,
       },
@@ -52,7 +54,8 @@ export const VENUE_PACKS: Record<VenueId, VenuePack> = {
         shortLabel: "Boarding Starts in 15 Min",
         category: "info",
         englishText:
-          "Pre-boarding begins in 15 minutes at Gate B14. Visual boarding alerts will flash on the gate screen.",
+          "Pre-boarding begins in {minutes} minutes at Gate {gate}. Visual boarding alerts will flash on the gate screen.",
+        fields: [{ key: "minutes", label: "Minutes", defaultValue: "15" }, { key: "gate", label: "Gate", defaultValue: "B14" }],
         aslGloss: "PRE-BOARD START 15 MINUTES GATE B-1-4. VISUAL ALERT FLASH GATE SCREEN.",
         durationSec: 5.0,
       },
@@ -70,7 +73,8 @@ export const VENUE_PACKS: Record<VenueId, VenuePack> = {
         shortLabel: "Confirm Seat Preference",
         category: "confirm",
         englishText:
-          "I have an aisle seat in row 12 or a window seat in row 14. Which seat do you prefer?",
+          "I have an aisle seat in row {aisleRow} or a window seat in row {windowRow}. Which seat do you prefer?",
+        fields: [{ key: "aisleRow", label: "Aisle row", defaultValue: "12" }, { key: "windowRow", label: "Window row", defaultValue: "14" }],
         aslGloss: "HAVE AISLE SEAT ROW 12 OR WINDOW SEAT ROW 14. WHICH YOU PREFER?",
         durationSec: 5.0,
       },
@@ -132,7 +136,8 @@ export const VENUE_PACKS: Record<VenueId, VenuePack> = {
         shortLabel: "Two Keycards · Floor 6",
         category: "info",
         englishText:
-          "Here are two keycards for Room 612. Tap your card in the elevator to reach the sixth floor.",
+          "Here are {count} keycards for Room {room}. Tap your card in the elevator to reach the {floor} floor.",
+        fields: [{ key: "count", label: "Keycards", defaultValue: "two" }, { key: "room", label: "Room", defaultValue: "612" }, { key: "floor", label: "Floor", defaultValue: "sixth" }],
         aslGloss: "HERE TWO KEYCARD ROOM 6-1-2. TAP CARD ELEVATOR GO FLOOR 6.",
         durationSec: 4.8,
       },
@@ -141,7 +146,8 @@ export const VENUE_PACKS: Record<VenueId, VenuePack> = {
         shortLabel: "2 PM Late Checkout Approved",
         category: "confirm",
         englishText:
-          "Late checkout at 2:00 PM tomorrow is approved at no extra charge.",
+          "Late checkout at {time} tomorrow is approved at no extra charge.",
+        fields: [{ key: "time", label: "Checkout time", defaultValue: "2:00 PM" }],
         aslGloss: "TOMORROW LATE CHECKOUT 2 P-M APPROVED, NO EXTRA COST.",
         durationSec: 3.8,
       },
@@ -292,7 +298,8 @@ export const VENUE_PACKS: Record<VenueId, VenuePack> = {
         shortLabel: "Refund Processed · 3–5 Days",
         category: "confirm",
         englishText:
-          "Your refund has been processed back to your original card. It posts within 3 to 5 business days.",
+          "Your refund has been processed back to your original card. It posts within {days} business days.",
+        fields: [{ key: "days", label: "Business days", defaultValue: "3 to 5" }],
         aslGloss: "YOUR REFUND PROCESSED BACK ORIGINAL CARD. ARRIVE 3 TO 5 BUSINESS DAYS.",
         durationSec: 5.0,
       },

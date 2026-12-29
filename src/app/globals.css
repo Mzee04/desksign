@@ -37,3 +37,11 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Kiosk touch targets: keep interactive controls at least 44px tall. */
+button,
+select,
+summary,
+a[href] {
+  min-height: 44px;
+}

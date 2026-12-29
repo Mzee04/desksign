@@ -26,25 +26,25 @@ interface InterpreterModalProps {
 const VRI_PROVIDERS = [
   {
     name: "Venue VRI Room (Default)",
-    desc: "Opens the venue's VRI room if one is configured; otherwise the Sign-Speak site",
+    desc: "Provider website only. Opening it does not start a call.",
     url: process.env.NEXT_PUBLIC_VRI_FALLBACK_URL || "https://www.sign-speak.com",
     badge: "Primary",
   },
   {
     name: "Convo VRI / VRS",
-    desc: "Deaf-owned certified ASL interpreter network",
+    desc: "Provider website only. Opening it does not start a call.",
     url: "https://www.convorelay.com",
     badge: "Certified",
   },
   {
     name: "Sorenson VRI",
-    desc: "24/7 on-demand certified ASL video interpreting",
+    desc: "Provider website only. Opening it does not start a call.",
     url: "https://www.sorenson.com",
     badge: "24/7",
   },
   {
     name: "Purple / ZVRS",
-    desc: "Enterprise & clinical certified VRI access",
+    desc: "Provider website only. Opening it does not start a call.",
     url: "https://www.zvrs.com",
     badge: "Clinical",
   },
@@ -86,10 +86,10 @@ export function InterpreterModal({
             </div>
             <div>
               <h2 id="vri-modal-title" className="text-xl font-semibold text-white">
-                Certified Human Interpreter (VRI) Fallback
+                Request a Certified Human Interpreter
               </h2>
               <p className="text-sm text-slate-400">
-                {venue.name} · AI pauses automatically while a human interpreter is on screen
+                {venue.name} · DeskSign cannot connect an interpreter. Staff must call the venue’s VRI provider.
               </p>
             </div>
           </div>
@@ -140,6 +140,9 @@ export function InterpreterModal({
             </div>
           </label>
 
+          <p className="text-xs font-semibold uppercase tracking-wider text-amber-200">
+            VRI provider websites (links only, they do not connect a call)
+          </p>
           <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
             {VRI_PROVIDERS.map((p) => (
               <a
@@ -171,7 +174,7 @@ export function InterpreterModal({
             <>
               <span className="inline-flex items-center gap-2 text-sm font-medium text-emerald-400">
                 <CheckCircle2 className="h-4 w-4" />
-                Certified VRI Handoff Active (AI paused)
+                Interpreter requested (AI paused). Staff, please call your VRI provider now.
               </span>
               <button
                 type="button"
@@ -196,7 +199,7 @@ export function InterpreterModal({
                 className="inline-flex items-center gap-2 rounded-xl bg-amber-500 px-5 py-2.5 text-sm font-semibold text-slate-950 transition hover:bg-amber-400"
               >
                 <PhoneCall className="h-4 w-4" />
-                Activate Certified VRI Handoff
+                Request interpreter (staff calls VRI)
               </button>
             </>
           )}

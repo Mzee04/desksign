@@ -25,6 +25,17 @@ export interface StaffPrompt {
   englishText: string;
   aslGloss: string;
   durationSec: number;
+  /**
+   * Optional fill-in details. When present, englishText is a template containing
+   * {key} placeholders that staff can edit before sending (defaults keep one-tap use).
+   */
+  fields?: StaffPromptField[];
+}
+
+export interface StaffPromptField {
+  key: string;
+  label: string;
+  defaultValue: string;
 }
 
 export interface VenuePack {

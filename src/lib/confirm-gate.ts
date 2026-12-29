@@ -143,6 +143,10 @@ export function confirmPendingUtterance(
   if (!state.pending) {
     return { nextState: state, confirmedTurn: null };
   }
+  // An unfinished (interim) caption cannot be confirmed: it may still change.
+  if (!state.pending.isFinal) {
+    return { nextState: state, confirmedTurn: null };
+  }
   const cleanText = state.pending.editedText.trim();
   if (!cleanText) {
     return { nextState: state, confirmedTurn: null };

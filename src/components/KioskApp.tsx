@@ -52,6 +52,18 @@ import type {
   VenueId,
 } from "@/lib/types";
 import { getVenuePack, VENUE_LIST } from "@/lib/venues";
+import {
+  defaultFieldValues,
+  fillPromptTemplate,
+  type PromptFieldValues,
+} from "@/lib/staff-prompts";
+import {
+  invalidateGeneration,
+  isCurrentGeneration,
+  isLatestRequest,
+  nextGeneration,
+  stopMediaStream,
+} from "@/lib/live-session";
 import { HintPackDrawer } from "./HintPackDrawer";
 import { InterpreterModal } from "./InterpreterModal";
 
@@ -77,6 +89,9 @@ interface ActiveStaffReplay {
   durationSec: number;
   source: "live-webrtc" | "live-rest" | "sample-replay";
   videoUrl?: string | null;
+  videoFailed?: boolean;
+  retryPrompt?: StaffPrompt;
+  retryText?: string;
   statusLabel: string;
   startedAt: number;
 }
@@ -113,12 +128,32 @@ export function KioskApp() {
   // Modals & VRI state
   const [vriModalOpen, setVriModalOpen] = useState(false);
   const [interpreterActive, setInterpreterActive] = useState(false);
+  const [highContrast, setHighContrast] = useState(false);
+  // Staff speech picked up by live speech recognition, captioned for the Deaf guest.
+  const [staffSpeechCaption, setStaffSpeechCaption] = useState<{
+    text: string;
+    interim: boolean;
+  } | null>(null);
+  // Fill-in details per staff prompt (room number, gate, ...), keyed by prompt id.
+  const [promptFieldEdits, setPromptFieldEdits] = useState<
+    Record<string, PromptFieldValues>
+  >({});
+  const [editingPromptId, setEditingPromptId] = useState<string | null>(null);
+  const [hasRemoteAvatar, setHasRemoteAvatar] = useState(false);
   const [hintDrawerOpen, setHintDrawerOpen] = useState(false);
 
   const webrtcRef = useRef<SignSpeakWebRTCClient | null>(null);
   const localVideoRef = useRef<HTMLVideoElement | null>(null);
   const remoteAvatarVideoRef = useRef<HTMLVideoElement | null>(null);
   const scenarioTimersRef = useRef<number[]>([]);
+  // Lifecycle guards
+  const liveGenRef = useRef({ current: 0 });
+  const deskSessionRef = useRef({ current: 0 });
+  const replySeqRef = useRef(0);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const remoteAvatarStreamRef = useRef<MediaStream | null>(null);
+  const interpreterActiveRef = useRef(false);
+  const confirmBarRef = useRef<HTMLDivElement | null>(null);
 
   const venue = useMemo(() => getVenuePack(venueId), [venueId]);
   const vriRecommendation = useMemo(
@@ -181,20 +216,36 @@ export function KioskApp() {
     setScenarioRunning(false);
   }, []);
 
-  const stopLiveSession = useCallback(async () => {
-    if (webrtcRef.current) {
-      await webrtcRef.current.disconnect();
-      webrtcRef.current = null;
-    }
+  const releaseLocalStream = useCallback(() => {
+    stopMediaStream(localStreamRef.current);
+    localStreamRef.current = null;
     if (localVideoRef.current) {
+      stopMediaStream(localVideoRef.current.srcObject as MediaStream | null);
       localVideoRef.current.srcObject = null;
+    }
+  }, []);
+
+  const stopLiveSession = useCallback(async () => {
+    // Any start still waiting on the key, the camera prompt, or the connection is now stale.
+    invalidateGeneration(liveGenRef.current);
+    const client = webrtcRef.current;
+    webrtcRef.current = null;
+    releaseLocalStream();
+    remoteAvatarStreamRef.current = null;
+    setHasRemoteAvatar(false);
+    if (remoteAvatarVideoRef.current) {
+      remoteAvatarVideoRef.current.srcObject = null;
     }
     setIsSigningLive(false);
     setRtStatus("idle");
     setRtDetail("");
     setRtQueuePos(null);
     setLiveToggleOn(false);
-  }, []);
+    setStaffSpeechCaption(null);
+    if (client) {
+      await client.disconnect();
+    }
+  }, [releaseLocalStream]);
 
   useEffect(() => {
     return () => {
@@ -204,6 +255,14 @@ export function KioskApp() {
   }, [clearScenarioTimers]);
 
   const startLiveWebRTC = useCallback(async () => {
+    if (interpreterActiveRef.current) {
+      setLiveError(
+        "An interpreter has been requested and AI recognition is paused. Tap “Resume AI Kiosk” before starting live signing."
+      );
+      return;
+    }
+    const gen = nextGeneration(liveGenRef.current);
+    const stillCurrent = () => isCurrentGeneration(liveGenRef.current, gen);
     setLiveError(null);
     setLiveToggleOn(true);
 
@@ -239,11 +298,20 @@ export function KioskApp() {
       }
 
       const secret = (await res.json()) as RealtimeClientSecretResponse;
+      if (!stillCurrent()) return;
+
       const stream = await navigator.mediaDevices.getUserMedia({
         video: { width: 1280, height: 720, facingMode: "user" },
         audio: true,
       });
 
+      // Closed, reset, or interpreter requested while the permission prompt was open.
+      if (!stillCurrent() || interpreterActiveRef.current) {
+        stopMediaStream(stream);
+        return;
+      }
+
+      localStreamRef.current = stream;
       if (localVideoRef.current) {
         localVideoRef.current.srcObject = stream;
       }
@@ -255,6 +323,7 @@ export function KioskApp() {
           setRtQueuePos(queuePos ?? null);
         },
         onSlrDelta: (evt) => {
+          if (!stillCurrent()) return;
           setGate((prev) =>
             receiveInterimUtterance(prev, {
               itemId: evt.item_id,
@@ -266,6 +335,7 @@ export function KioskApp() {
           );
         },
         onSlrDone: (evt) => {
+          if (!stillCurrent()) return;
           setIsSigningLive(false);
           setGate((prev) =>
             receiveFinalUtterance(prev, {
@@ -278,9 +348,17 @@ export function KioskApp() {
             })
           );
         },
+        onAsrDelta: (evt) => {
+          if (!stillCurrent()) return;
+          const text = evt.text.trim();
+          if (text) setStaffSpeechCaption({ text, interim: true });
+        },
         onAsrDone: (evt) => {
+          if (!stillCurrent()) return;
           const text = evt.text.trim();
           if (!text) return;
+          // Show what staff said on the Deaf guest's side as large captions.
+          setStaffSpeechCaption({ text, interim: false });
           setGate((prev) => ({
             ...prev,
             history: [
@@ -300,10 +378,16 @@ export function KioskApp() {
           }));
         },
         onSlgStream: (remoteStream) => {
-          if (remoteAvatarVideoRef.current) {
-            remoteAvatarVideoRef.current.srcObject = remoteStream;
-          }
-        },
+        if (!stillCurrent()) return;
+        // The avatar stream can arrive before its <video> is mounted, so keep it
+        // and attach it whenever the player mounts (see attachRemoteAvatar).
+        remoteAvatarStreamRef.current = remoteStream;
+        setHasRemoteAvatar(true);
+        if (remoteAvatarVideoRef.current) {
+          remoteAvatarVideoRef.current.srcObject = remoteStream;
+          void remoteAvatarVideoRef.current.play?.().catch(() => {});
+        }
+      },
         onUsageUpdate: (sec) => setRtUsageSec(sec),
         onError: (msg) => setLiveError(msg),
       });
@@ -311,16 +395,43 @@ export function KioskApp() {
       webrtcRef.current = client;
       await client.connect(secret, stream, apiStatus.apiBase);
     } catch (err) {
+      if (!stillCurrent()) return;
+      releaseLocalStream();
       const msg = err instanceof Error ? err.message : "Failed to start WebRTC session";
       setLiveError(msg);
       setRtStatus("error");
       setRtDetail(msg);
     }
-  }, [apiStatus, selectedModel, venue.name, venueId]);
+  }, [apiStatus, selectedModel, venue.name, venueId, releaseLocalStream]);
+
+  // Attach the live avatar stream when its player mounts (it may have arrived earlier).
+  const attachRemoteAvatar = useCallback((el: HTMLVideoElement | null) => {
+    remoteAvatarVideoRef.current = el;
+    if (el && remoteAvatarStreamRef.current && el.srcObject !== remoteAvatarStreamRef.current) {
+      el.srcObject = remoteAvatarStreamRef.current;
+      void el.play?.().catch(() => {});
+    }
+  }, []);
+
+  // Attach the local camera preview if the stream arrived before the <video> mounted.
+  const attachLocalVideo = useCallback((el: HTMLVideoElement | null) => {
+    localVideoRef.current = el;
+    if (el && localStreamRef.current && el.srcObject !== localStreamRef.current) {
+      el.srcObject = localStreamRef.current;
+    }
+  }, []);
+
+  useEffect(() => {
+    interpreterActiveRef.current = interpreterActive;
+  }, [interpreterActive]);
 
   const handleToggleLive = () => {
     if (liveToggleOn) {
       void stopLiveSession();
+    } else if (interpreterActive) {
+      setLiveError(
+        "An interpreter has been requested and AI recognition is paused. Tap “Resume AI Kiosk” before starting live signing."
+      );
     } else {
       void startLiveWebRTC();
     }
@@ -329,7 +440,14 @@ export function KioskApp() {
   const runSampleScenario = useCallback(
     (scenario: SampleScenario) => {
       clearScenarioTimers();
+      // A sample scenario is a demo: stop any live camera session first.
+      if (liveToggleOn || webrtcRef.current || localStreamRef.current) {
+        void stopLiveSession();
+      }
+      invalidateGeneration(deskSessionRef.current);
+      replySeqRef.current += 1;
       setInterpreterActive(false);
+      setStaffSpeechCaption(null);
       setVenueId(scenario.venueId);
       setActiveScenarioId(scenario.id);
       setHighlightedPromptId(null);
@@ -395,7 +513,7 @@ export function KioskApp() {
             const audio = new Audio(url);
             audio.onended = () => URL.revokeObjectURL(url);
             await audio.play();
-            setSpeechNotice("Voiced via Sign-Speak /v1/audio/speech");
+            setSpeechNotice("Spoken aloud with the Sign-Speak voice");
             return;
           }
           const err = (await res.json().catch(() => ({}))) as {
@@ -419,7 +537,7 @@ export function KioskApp() {
           setSpeechNotice(
             liveFailure
               ? `${liveFailure} Read aloud with the browser's voice instead.`
-              : "Sample Replay · Browser TTS (set SIGN_SPEAK_API_KEY for /v1/audio/speech)"
+              : "Sample Replay · Spoken with the browser voice"
           );
           return;
         } catch {
@@ -445,7 +563,26 @@ export function KioskApp() {
     }
   };
 
-  const handleSendStaffPrompt = async (prompt: StaffPrompt) => {
+  const promptValues = (prompt: StaffPrompt): PromptFieldValues => ({
+    ...defaultFieldValues(prompt),
+    ...(promptFieldEdits[prompt.id] ?? {}),
+  });
+
+  const promptText = (prompt: StaffPrompt): string =>
+    fillPromptTemplate(prompt, promptFieldEdits[prompt.id] ?? null);
+
+  const handleSendStaffPrompt = async (
+    prompt: StaffPrompt,
+    textOverride?: string
+  ) => {
+    const englishText = textOverride ?? promptText(prompt);
+    const fields = promptFieldEdits[prompt.id];
+    const session = deskSessionRef.current.current;
+    const seq = ++replySeqRef.current;
+    // Drop results that arrive after Reset Desk / a new scenario, or after a newer reply.
+    const stillValid = () =>
+      deskSessionRef.current.current === session &&
+      isLatestRequest(replySeqRef.current, seq);
     setHighlightedPromptId(null);
     const turnId = `staff_${prompt.id}_${Date.now()}`;
     const nowTime = new Date().toLocaleTimeString([], {
@@ -455,11 +592,11 @@ export function KioskApp() {
 
     // Path 1: Live WebRTC slg.render
     if (rtStatus === "admitted" && webrtcRef.current) {
-      webrtcRef.current.renderAvatarPrompt(prompt.englishText);
+      webrtcRef.current.renderAvatarPrompt(englishText);
       const turn: ConversationTurn = {
         id: turnId,
         speaker: "staff",
-        text: prompt.englishText,
+        text: englishText,
         aslGloss: prompt.aslGloss,
         promptId: prompt.id,
         model: "slg.3 (WebRTC)",
@@ -469,11 +606,11 @@ export function KioskApp() {
       setGate((prev) => ({ ...prev, history: [...prev.history, turn] }));
       setActiveStaffReplay({
         id: turnId,
-        englishText: prompt.englishText,
+        englishText: englishText,
         aslGloss: prompt.aslGloss,
         durationSec: prompt.durationSec,
         source: "live-webrtc",
-        statusLabel: "LIVE WebRTC · slg.render streaming to Deaf Guest",
+        statusLabel: "LIVE · Signing avatar for the Deaf guest",
         startedAt: Date.now(),
       });
       return;
@@ -482,9 +619,10 @@ export function KioskApp() {
     // Path 2: Live REST /v1/sign/generations (cached server-side)
     if (apiStatus?.liveConfigured) {
       const showCaptionFallback = (reason: string) => {
+        if (!stillValid()) return;
         setActiveStaffReplay({
           id: turnId,
-          englishText: prompt.englishText,
+          englishText: englishText,
           aslGloss: prompt.aslGloss,
           durationSec: prompt.durationSec,
           source: "sample-replay",
@@ -499,11 +637,11 @@ export function KioskApp() {
 
       setActiveStaffReplay({
         id: turnId,
-        englishText: prompt.englishText,
+        englishText: englishText,
         aslGloss: prompt.aslGloss,
         durationSec: prompt.durationSec,
         source: "live-rest",
-        statusLabel: "Requesting cached Sign-Speak /v1/sign/generations (slg.3.md)…",
+        statusLabel: "Requesting signing avatar…",
         startedAt: Date.now(),
       });
       try {
@@ -513,7 +651,8 @@ export function KioskApp() {
           body: JSON.stringify({
             venueId,
             promptId: prompt.id,
-            text: prompt.englishText,
+            text: englishText,
+            fields,
           }),
         });
         type Generation = {
@@ -529,6 +668,7 @@ export function KioskApp() {
           showCaptionFallback(failureReason(res.status, err.error?.code, err.error?.message));
         } else {
           const data = (await res.json()) as { cached: boolean; generation: Generation };
+      if (!stillValid()) return;
           let gen = data.generation ?? {};
           // Jobs are asynchronous (202 queued): poll until the avatar video is ready.
           const deadline = Date.now() + 90_000;
@@ -543,19 +683,22 @@ export function KioskApp() {
             const poll = await fetch(`/api/sign-speak/generations/${encodeURIComponent(gen.id)}`);
             if (!poll.ok) break;
             gen = (await poll.json()) as Generation;
+            if (!stillValid()) return;
           }
           const videoUrl = gen.output?.url ?? null;
           if (videoUrl) {
             setActiveStaffReplay({
               id: turnId,
-              englishText: prompt.englishText,
+              englishText: englishText,
               aslGloss: prompt.aslGloss,
               durationSec: prompt.durationSec,
               source: "live-rest",
               videoUrl,
+              retryPrompt: prompt,
+              retryText: englishText,
               statusLabel: data.cached
-                ? "LIVE · Pre-cached slg.3.md avatar prompt"
-                : "LIVE · slg.3.md avatar prompt",
+                ? "LIVE · Saved signing avatar"
+                : "LIVE · Signing avatar",
               startedAt: Date.now(),
             });
           } else {
@@ -569,6 +712,7 @@ export function KioskApp() {
       } catch {
         showCaptionFallback("Sign-Speak avatar unavailable (network error).");
       }
+      if (!stillValid()) return;
       setGate((prev) => ({
         ...prev,
         history: [
@@ -576,7 +720,7 @@ export function KioskApp() {
           {
             id: turnId,
             speaker: "staff",
-            text: prompt.englishText,
+            text: englishText,
             aslGloss: prompt.aslGloss,
             promptId: prompt.id,
             model: "slg.3.md",
@@ -589,6 +733,7 @@ export function KioskApp() {
     }
 
     // Path 3: Clearly labelled Sample Replay mode
+    if (!stillValid()) return;
     setGate((prev) => ({
       ...prev,
       history: [
@@ -596,7 +741,7 @@ export function KioskApp() {
         {
           id: turnId,
           speaker: "staff",
-          text: prompt.englishText,
+          text: englishText,
           aslGloss: prompt.aslGloss,
           promptId: prompt.id,
           model: "slg.3.md (sample)",
@@ -607,13 +752,60 @@ export function KioskApp() {
     }));
     setActiveStaffReplay({
       id: turnId,
-      englishText: prompt.englishText,
+      englishText: englishText,
       aslGloss: prompt.aslGloss,
       durationSec: prompt.durationSec,
       source: "sample-replay",
-      statusLabel: "SAMPLE REPLAY · Pre-cached slg.3.md Staff ASL Prompt",
+      statusLabel: "SAMPLE REPLAY · Staff prompt captions",
       startedAt: Date.now(),
     });
+  };
+
+  // Reload a failed avatar video with a freshly issued (short-lived) URL.
+  const retryStaffVideo = async (replay: ActiveStaffReplay) => {
+    if (!replay.retryPrompt) return;
+    const prompt = replay.retryPrompt;
+    setActiveStaffReplay({ ...replay, videoFailed: false, videoUrl: null });
+    try {
+      const res = await fetch("/api/sign-speak/generations", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          venueId,
+          promptId: prompt.id,
+          text: replay.retryText ?? replay.englishText,
+          fields: promptFieldEdits[prompt.id],
+        }),
+      });
+      if (!res.ok) throw new Error(String(res.status));
+      const data = (await res.json()) as {
+        generation?: { id?: string; status?: string; output?: { url?: string } | null };
+      };
+      let gen = data.generation ?? {};
+      const deadline = Date.now() + 90_000;
+      while (
+        !gen.output?.url &&
+        gen.id &&
+        gen.status !== "failed" &&
+        gen.status !== "canceled" &&
+        Date.now() < deadline
+      ) {
+        await new Promise((r) => window.setTimeout(r, 2000));
+        const poll = await fetch(`/api/sign-speak/generations/${encodeURIComponent(gen.id)}`);
+        if (!poll.ok) break;
+        gen = (await poll.json()) as typeof gen;
+      }
+      const url = gen.output?.url ?? null;
+      setActiveStaffReplay((prev) =>
+        prev && prev.id === replay.id
+          ? { ...prev, videoUrl: url, videoFailed: !url, startedAt: Date.now() }
+          : prev
+      );
+    } catch {
+      setActiveStaffReplay((prev) =>
+        prev && prev.id === replay.id ? { ...prev, videoFailed: true } : prev
+      );
+    }
   };
 
   const handleSendCustomStaffReply = (e: React.FormEvent) => {
@@ -633,9 +825,9 @@ export function KioskApp() {
 
   const handleConnectInterpreter = (shareSummary: boolean) => {
     clearScenarioTimers();
-    if (liveToggleOn) {
-      void stopLiveSession();
-    }
+    // Always stop the camera, even if live mode is still starting.
+    void stopLiveSession();
+    interpreterActiveRef.current = true;
     setInterpreterActive(true);
     setVriModalOpen(false);
     setGate((prev) => ({
@@ -647,8 +839,8 @@ export function KioskApp() {
           id: `vri_${Date.now()}`,
           speaker: "system",
           text: shareSummary
-            ? "Certified Human Interpreter (VRI) activated · AI paused · Guest consented to share confirmed desk summary."
-            : "Certified Human Interpreter (VRI) activated · AI paused · No prior transcript shared.",
+            ? "Interpreter requested. Staff, please call your VRI provider now. AI paused. Guest agreed to share the confirmed desk summary."
+            : "Interpreter requested. Staff, please call your VRI provider now. AI paused. No prior transcript shared.",
           source: "system",
           timestamp: new Date().toLocaleTimeString([], {
             hour: "2-digit",
@@ -661,6 +853,13 @@ export function KioskApp() {
 
   const handleResetDesk = () => {
     clearScenarioTimers();
+    // Stop the camera and invalidate anything still loading for the previous guest.
+    void stopLiveSession();
+    invalidateGeneration(deskSessionRef.current);
+    replySeqRef.current += 1;
+    setStaffSpeechCaption(null);
+    setLiveError(null);
+    setEditingPromptId(null);
     setGate(createInitialGateState());
     setActiveScenarioId(null);
     setHighlightedPromptId(null);
@@ -702,12 +901,18 @@ export function KioskApp() {
             />
             {rtStatus === "admitted"
               ? `LIVE · ${selectedModel}`
-              : "SAMPLE REPLAY · Sign-Speak /v1"}
+              : "SAMPLE REPLAY · Demo"}
           </span>
         </div>
       </div>
 
       <div className="flex flex-1 flex-col gap-4 p-5">
+        {liveError && !liveToggleOn && (
+          <p role="alert" className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3 text-sm text-rose-200">
+            {liveError}
+          </p>
+        )}
+
         {/* Live WebRTC Panel (shown when Live Toggle is ON) */}
         {liveToggleOn && (
           <div className="rounded-xl border border-sky-500/40 bg-slate-950/90 p-4">
@@ -719,7 +924,7 @@ export function KioskApp() {
                   }`}
                 />
                 <span className="text-sm font-semibold text-white">
-                  Live Sign-Speak WebRTC (<code>/v1/realtime/calls</code>)
+                  Live camera signing
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -763,7 +968,7 @@ export function KioskApp() {
               <div className="mt-3 space-y-3">
                 <div className="relative overflow-hidden rounded-lg border border-slate-800 bg-black">
                   <video
-                    ref={localVideoRef}
+                    ref={attachLocalVideo}
                     autoPlay
                     muted
                     playsInline
@@ -795,7 +1000,7 @@ export function KioskApp() {
                     className="inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-3.5 py-2 text-xs font-semibold text-slate-950 disabled:opacity-40"
                   >
                     <Camera className="h-3.5 w-3.5" />
-                    Start Signing (slr.start)
+                    Start signing
                   </button>
                   <button
                     type="button"
@@ -807,7 +1012,7 @@ export function KioskApp() {
                     className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500 px-3.5 py-2 text-xs font-semibold text-white disabled:opacity-40"
                   >
                     <Square className="h-3.5 w-3.5" />
-                    Finish Utterance (slr.stop)
+                    Done
                   </button>
                 </div>
               </div>
@@ -823,10 +1028,11 @@ export function KioskApp() {
                 <PhoneCall className="h-5 w-5 text-amber-400" />
                 <div>
                   <p className="text-sm font-semibold text-amber-100">
-                    Certified Human Interpreter (VRI) Active
+                    Interpreter requested. Staff, please call your VRI provider now.
                   </p>
                   <p className="text-xs text-amber-200/85">
-                    Sign-Speak AI recognition is paused for privacy while your interpreter is connected.
+                    DeskSign does not connect an interpreter by itself. AI recognition is paused until staff resumes it.
+                    Provider websites are listed in the interpreter panel.
                   </p>
                 </div>
               </div>
@@ -854,57 +1060,112 @@ export function KioskApp() {
             )}
           </div>
 
+          {liveToggleOn && hasRemoteAvatar && (
+            <div className="mt-3">
+              <p className="mb-1.5 text-xs font-medium text-teal-200">Live signing avatar</p>
+              <video
+                ref={attachRemoteAvatar}
+                autoPlay
+                playsInline
+                aria-label="Live signing avatar"
+                className="h-56 w-full rounded-lg border border-slate-800 bg-black object-contain"
+              />
+            </div>
+          )}
+
+          {staffSpeechCaption && (
+            <div
+              className={`
+                highContrast
+                  ? "mt-3 rounded-lg border border-yellow-300 bg-black p-3 text-yellow-300"
+                  : "mt-3 rounded-lg border border-indigo-400/40 bg-indigo-500/10 p-3 text-white"
+              }`}
+              aria-live="polite"
+            >
+              <p className="text-xs font-semibold uppercase tracking-wider opacity-80">
+                Staff said{staffSpeechCaption.interim ? " (listening…)" : ""}
+              </p>
+              <p className={`mt-1 font-semibold ${CAPTION_SIZE_CLASS[fontScale]}`}>
+                {staffSpeechCaption.text}
+              </p>
+            </div>
+          )}
+
           {activeStaffReplay ? (
             <div className="mt-3 space-y-3" aria-live="polite">
-              {activeStaffReplay.source === "live-webrtc" ? (
+              {activeStaffReplay.source !== "live-webrtc" && activeStaffReplay.videoUrl && !activeStaffReplay.videoFailed ? (
                 <video
-                  ref={remoteAvatarVideoRef}
-                  autoPlay
-                  playsInline
-                  className="h-44 w-full rounded-lg border border-slate-800 bg-black object-contain"
-                />
-              ) : activeStaffReplay.videoUrl ? (
-                <video
+                  key={activeStaffReplay.videoUrl}
                   src={activeStaffReplay.videoUrl}
                   autoPlay
                   controls
                   playsInline
-                  className="h-44 w-full rounded-lg border border-slate-800 bg-black object-contain"
+                  aria-label="Signing avatar video"
+                  onError={() =>
+                    setActiveStaffReplay((prev) =>
+                      prev && prev.id === activeStaffReplay.id
+                        ? { ...prev, videoFailed: true }
+                        : prev
+                    )
+                  }
+                  className="h-56 w-full rounded-lg border border-slate-800 bg-black object-contain"
                 />
-              ) : (
-                <div className="rounded-lg border border-teal-500/30 bg-gradient-to-br from-slate-900 via-[#0d1d2d] to-slate-900 p-4">
-                  <div className="flex items-center justify-between text-xs text-teal-300">
-                    <span className="inline-flex items-center gap-1.5 font-medium">
-                      <Play className="h-3.5 w-3.5 fill-teal-400 text-teal-400" />
-                      {activeStaffReplay.source === "sample-replay"
-                        ? "Sample ASL Avatar Preview (slg.3.md)"
-                        : "Generating slg.3.md Avatar…"}
-                    </span>
-                    <span>{replayProgress}%</span>
-                  </div>
-                  <p className={`mt-2.5 font-semibold text-white ${CAPTION_SIZE_CLASS[fontScale]}`}>
-                    “{activeStaffReplay.englishText}”
-                  </p>
-                  {activeStaffReplay.aslGloss && (
-                    <p className="mt-2 font-mono text-xs tracking-wide text-teal-200/80">
-                      ASL GLOSS: {activeStaffReplay.aslGloss}
-                    </p>
+              ) : activeStaffReplay.source === "live-rest" && !activeStaffReplay.videoUrl && activeStaffReplay.statusLabel.startsWith("Requesting") ? (
+                <p className="text-xs text-teal-300">Preparing the signing avatar…</p>
+              ) : activeStaffReplay.source === "sample-replay" && !activeStaffReplay.videoUrl ? (
+                <div className="flex items-center justify-between text-xs text-teal-300">
+                  <span className="inline-flex items-center gap-1.5 font-medium">
+                    <Play className="h-3.5 w-3.5 fill-teal-400 text-teal-400" />
+                    Sample replay: captions only, no avatar video in sample mode
+                  </span>
+                  <span>{replayProgress}%</span>
+                </div>
+              ) : null}
+
+              {activeStaffReplay.videoFailed && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs text-amber-100">
+                  <span>The avatar video could not be played. Captions are shown below.</span>
+                  {activeStaffReplay.retryPrompt && (
+                    <button
+                      type="button"
+                      onClick={() => void retryStaffVideo(activeStaffReplay)}
+                      className="rounded-lg bg-amber-400 px-3 py-2 text-xs font-bold text-slate-950"
+                    >
+                      Reload video
+                    </button>
                   )}
+                </div>
+              )}
+
+              {/* Captions stay visible next to any avatar video. */}
+              <div
+                className={`
+                  highContrast
+                    ? "rounded-lg border-2 border-yellow-300 bg-black p-4"
+                    : "rounded-lg border border-teal-500/30 bg-gradient-to-br from-slate-900 via-[#0d1d2d] to-slate-900 p-4"
+                }`}
+              >
+                <p
+                  className={`font-semibold ${highContrast ? "text-yellow-300" : "text-white"} ${CAPTION_SIZE_CLASS[fontScale]}`}
+                >
+                  “{activeStaffReplay.englishText}”
+                </p>
+                {activeStaffReplay.source === "sample-replay" && !activeStaffReplay.videoUrl && (
                   <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-slate-800">
                     <div
                       className="h-full rounded-full bg-teal-400 transition-all duration-100"
                       style={{ width: `${replayProgress}%` }}
                     />
                   </div>
-                </div>
-              )}
+                )}
+              </div>
             </div>
-          ) : (
+          ) : !(liveToggleOn && hasRemoteAvatar) && !staffSpeechCaption ? (
             <div className="mt-2.5 flex min-h-[64px] items-center justify-center rounded-lg border border-dashed border-slate-800 bg-slate-900/30 px-4 text-center text-xs text-slate-400">
-              When front-desk staff taps a pre-cached ASL prompt or replies, the signing avatar &amp;
-              large captions appear here immediately.
+              When front-desk staff taps an ASL prompt or replies, the signing avatar and large
+              captions appear here.
             </div>
-          )}
+          ) : null}
         </div>
 
         {/* CONFIRM BEFORE SPEAK GATE */}
@@ -927,7 +1188,7 @@ export function KioskApp() {
             {gate.pending ? (
               <div className="flex items-center gap-2 text-xs">
                 <span className="rounded-md bg-slate-800 px-2 py-0.5 font-mono text-slate-300">
-                  {gate.pending.model}
+                  {gate.pending.source === "sample-replay" ? "Sample" : "Live"}
                 </span>
                 {gate.pending.confidence !== null && (
                   <span
@@ -944,7 +1205,7 @@ export function KioskApp() {
               </div>
             ) : (
               <span className="text-xs text-slate-400">
-                Nothing is voiced until you tap Confirm
+                Nothing is spoken or sent until you confirm
               </span>
             )}
           </div>
@@ -953,7 +1214,7 @@ export function KioskApp() {
             <div className="mt-6 flex flex-col items-center justify-center py-6 text-center">
               <p className="max-w-md text-base text-slate-300">
                 Tap any <strong>1-Click Scenario</strong> above for an instant zero-setup proof, or
-                toggle <strong>Live iris.5.glimpse WebRTC</strong> to sign with your camera.
+                choose <strong>Live camera signing</strong> to sign with your camera.
               </p>
               {speechNotice && (
                 <p role="status" className="mt-4 inline-flex items-center gap-1.5 rounded-full bg-emerald-500/15 px-3 py-1 text-xs font-medium text-emerald-300">
@@ -996,14 +1257,18 @@ export function KioskApp() {
                       ? "Review or edit before voicing to front-desk staff:"
                       : "Recognizing signing live (waiting for final utterance)…"}
                   </span>
-                  <span className="text-slate-400">Private to Deaf guest</span>
+                  <span className="text-slate-400">Nothing is spoken or sent until you confirm</span>
                 </label>
                 <textarea
                   id="confirm-caption-input"
                   rows={2}
                   value={gate.pending.editedText}
                   onChange={(e) => setGate((prev) => editPendingUtterance(prev, e.target.value))}
-                  className={`w-full rounded-xl border border-slate-700 bg-slate-950/90 p-3.5 font-semibold text-white focus:border-sky-400 focus:outline-none ${CAPTION_SIZE_CLASS[fontScale]}`}
+                  className={`w-full rounded-xl border p-3.5 font-semibold focus:outline-none ${
+                    highContrast
+                      ? "border-yellow-300 bg-black text-yellow-300 focus:border-yellow-200"
+                      : "border-slate-700 bg-slate-950/90 text-white focus:border-sky-400"
+                  } ${CAPTION_SIZE_CLASS[fontScale]}`}
                 />
               </div>
 
@@ -1043,11 +1308,21 @@ export function KioskApp() {
                 </div>
               )}
 
-              {/* Action Buttons */}
-              <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              {/* Action Buttons: fixed to the bottom of the screen so Confirm stays visible */}
+              <div className="h-24" aria-hidden="true" />
+              <div
+                ref={confirmBarRef}
+                className="fixed inset-x-0 bottom-0 z-40 border-t border-slate-700 bg-[#0b1220]/95 px-4 py-3 shadow-[0_-8px_24px_rgba(0,0,0,0.45)] backdrop-blur"
+              >
+                <div className="mx-auto flex max-w-[1480px] flex-wrap items-center gap-2.5">
+                <p className="w-full text-xs text-slate-300 sm:w-auto sm:flex-1">
+                  {gate.pending.isFinal
+                    ? "Check the caption, then confirm to send it to staff."
+                    : "Still reading the signing. Confirm unlocks when the caption is final."}
+                </p>
                 <button
                   type="button"
-                  disabled={!gate.pending.editedText.trim()}
+                  disabled={!gate.pending.isFinal || !gate.pending.editedText.trim()}
                   onClick={() => handleConfirmSpeak(true)}
                   className="inline-flex min-h-[48px] flex-1 items-center justify-center gap-2 rounded-xl bg-emerald-500 px-5 py-3 text-base font-bold text-slate-950 shadow-lg shadow-emerald-500/20 transition hover:bg-emerald-400 disabled:opacity-40"
                 >
@@ -1056,7 +1331,7 @@ export function KioskApp() {
                 </button>
                 <button
                   type="button"
-                  disabled={!gate.pending.editedText.trim()}
+                  disabled={!gate.pending.isFinal || !gate.pending.editedText.trim()}
                   onClick={() => handleConfirmSpeak(false)}
                   className="inline-flex min-h-[48px] items-center justify-center gap-1.5 rounded-xl border border-slate-700 bg-slate-800/80 px-4 py-3 text-sm font-semibold text-slate-100 hover:bg-slate-700 disabled:opacity-40"
                 >
@@ -1071,6 +1346,7 @@ export function KioskApp() {
                   <Trash2 className="h-4 w-4" />
                   Discard
                 </button>
+                </div>
               </div>
             </div>
           )}
@@ -1106,6 +1382,28 @@ export function KioskApp() {
       </div>
 
       <div className="flex flex-1 flex-col gap-4 p-5">
+        {interpreterActive && (
+          <div
+            role="alert"
+            className="rounded-xl border-2 border-amber-400 bg-amber-400/15 p-4 text-amber-50"
+          >
+            <p className="flex items-center gap-2 text-sm font-bold">
+              <PhoneCall className="h-4 w-4" />
+              Interpreter requested. Staff, please call your VRI provider now.
+            </p>
+            <p className="mt-1 text-xs text-amber-100/90">
+              DeskSign has not connected an interpreter. Use your venue’s VRI service or phone to
+              reach one, then tap “Resume AI Kiosk” on the guest side when finished.
+            </p>
+            <button
+              type="button"
+              onClick={() => setVriModalOpen(true)}
+              className="mt-2 inline-flex min-h-[44px] items-center rounded-lg bg-amber-400 px-3 text-xs font-bold text-slate-950"
+            >
+              Show VRI provider websites
+            </button>
+          </div>
+        )}
         {/* Confirmed Conversation Transcript */}
         <div className="flex min-h-[210px] flex-1 flex-col rounded-xl border border-slate-800 bg-slate-950/60 p-4">
           <div className="mb-3 flex items-center justify-between">
@@ -1113,13 +1411,13 @@ export function KioskApp() {
               Confirmed Desk Transcript
             </span>
             <span className="text-[11px] text-slate-400">
-              {gate.spokenCount} voiced · {gate.discardedCount} discarded privately
+              {gate.spokenCount} voiced · {gate.discardedCount} discarded before sending
             </span>
           </div>
 
           {gate.history.length === 0 ? (
             <div className="flex flex-1 items-center justify-center text-center text-sm text-slate-400">
-              Only confirmed Deaf guest messages appear here. Staff never sees unconfirmed drafts.
+              Only confirmed Deaf guest messages appear here. Nothing is spoken or sent until the guest confirms.
             </div>
           ) : (
             <div
@@ -1176,35 +1474,88 @@ export function KioskApp() {
               Pre-Cached Staff ASL Prompts ({venue.name})
             </span>
             <span className="text-[11px] text-slate-400">
-              1 tap → <code>slg.3.md</code> avatar + captions
+              1 tap sends the signing avatar + captions
             </span>
           </div>
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
             {venue.prompts.map((prompt) => {
               const isHighlighted = highlightedPromptId === prompt.id;
+              const hasFields = Boolean(prompt.fields && prompt.fields.length > 0);
+              const isEditing = editingPromptId === prompt.id;
+              const values = promptValues(prompt);
               return (
-                <button
+                <div
                   key={prompt.id}
-                  type="button"
-                  onClick={() => void handleSendStaffPrompt(prompt)}
-                  className={`group flex flex-col items-start rounded-xl border p-3 text-left transition ${
+                  className={`flex flex-col rounded-xl border transition ${
                     isHighlighted
                       ? "border-teal-400 bg-teal-500/15 ring-2 ring-teal-400/40"
-                      : "border-slate-800 bg-slate-900/70 hover:border-indigo-400/50 hover:bg-slate-900"
+                      : "border-slate-800 bg-slate-900/70"
                   }`}
                 >
-                  <div className="flex w-full items-center justify-between gap-2">
-                    <span className="text-xs font-bold text-white group-hover:text-teal-200">
-                      {prompt.shortLabel}
-                    </span>
-                    <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
-                      {prompt.durationSec}s
-                    </span>
-                  </div>
-                  <p className="mt-1 line-clamp-2 text-xs text-slate-400">
-                    {prompt.englishText}
-                  </p>
-                </button>
+                  <button
+                    type="button"
+                    onClick={() => void handleSendStaffPrompt(prompt)}
+                    className="group flex min-h-[44px] flex-1 flex-col items-start rounded-xl p-3 text-left hover:bg-slate-900"
+                  >
+                    <div className="flex w-full items-center justify-between gap-2">
+                      <span className="text-xs font-bold text-white group-hover:text-teal-200">
+                        {prompt.shortLabel}
+                      </span>
+                      <span className="shrink-0 rounded bg-slate-800 px-1.5 py-0.5 text-[10px] text-slate-400">
+                        {prompt.durationSec}s
+                      </span>
+                    </div>
+                    <p className="mt-1 line-clamp-2 text-xs text-slate-400">
+                      {promptText(prompt)}
+                    </p>
+                  </button>
+                  {hasFields && (
+                    <div className="border-t border-slate-800 px-3 py-2">
+                      <button
+                        type="button"
+                        aria-expanded={isEditing}
+                        onClick={() => setEditingPromptId(isEditing ? null : prompt.id)}
+                        className="inline-flex min-h-[44px] items-center gap-1.5 rounded-lg px-2 text-xs font-semibold text-indigo-200 hover:bg-slate-800"
+                      >
+                        <Edit3 className="h-3.5 w-3.5" />
+                        {isEditing ? "Hide details" : "Edit details"}
+                      </button>
+                      {isEditing && (
+                        <div className="mt-1 grid grid-cols-1 gap-2">
+                          {prompt.fields!.map((field) => (
+                            <label key={field.key} className="flex flex-col gap-1 text-xs text-slate-300">
+                              {field.label}
+                              <input
+                                type="text"
+                                value={values[field.key] ?? ""}
+                                maxLength={40}
+                                onChange={(e) =>
+                                  setPromptFieldEdits((prev) => ({
+                                    ...prev,
+                                    [prompt.id]: {
+                                      ...defaultFieldValues(prompt),
+                                      ...(prev[prompt.id] ?? {}),
+                                      [field.key]: e.target.value,
+                                    },
+                                  }))
+                                }
+                                className="min-h-[44px] rounded-lg border border-slate-700 bg-slate-950 px-3 text-sm text-white focus:border-indigo-400 focus:outline-none"
+                              />
+                            </label>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => void handleSendStaffPrompt(prompt)}
+                            className="inline-flex min-h-[44px] items-center justify-center gap-1.5 rounded-lg bg-indigo-500 px-3 text-xs font-semibold text-white hover:bg-indigo-400"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                            Send with these details
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </div>
               );
             })}
           </div>
@@ -1304,6 +1655,19 @@ export function KioskApp() {
             ))}
           </div>
 
+          <button
+            type="button"
+            onClick={() => setHighContrast((v) => !v)}
+            aria-pressed={highContrast}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-semibold ${
+              highContrast
+                ? "border-yellow-300 bg-yellow-300 text-black"
+                : "border-slate-800 bg-slate-900 text-slate-300 hover:bg-slate-800"
+            }`}
+          >
+            High contrast
+          </button>
+
           {/* Swap Sides */}
           <button
             type="button"
@@ -1327,7 +1691,7 @@ export function KioskApp() {
             }`}
           >
             <Radio className="h-3.5 w-3.5" />
-            {liveToggleOn ? "Live WebRTC ON" : "Live iris.5.glimpse"}
+            {liveToggleOn ? "Live camera ON" : "Live camera signing"}
           </button>
 
           {/* 1-Tap Certified Human Interpreter Fallback */}
@@ -1341,12 +1705,46 @@ export function KioskApp() {
             }`}
           >
             <PhoneCall className="h-3.5 w-3.5" />
-            {interpreterActive ? "VRI Active" : "Certified Interpreter"}
+            {interpreterActive ? "Interpreter requested" : "Request interpreter"}
           </button>
         </div>
       </header>
 
-      {/* Zero-Setup 60-Second Proof Strip: 3 Consented 1-Click Scenarios */}
+      {/* Zero-Setup 60-Second Proof Strip: 3 scripted 1-click scenarios */}
+      <div className="mt-4 flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          onClick={() => {
+            const scenario =
+              SAMPLE_SCENARIOS.find((sc) => sc.venueId === venueId) ?? SAMPLE_SCENARIOS[0];
+            runSampleScenario(scenario);
+          }}
+          className="inline-flex min-h-[52px] items-center gap-2 rounded-2xl bg-sky-400 px-6 text-base font-bold text-slate-950 shadow-lg shadow-sky-500/25 hover:bg-sky-300"
+        >
+          <Play className="h-5 w-5 fill-slate-950" />
+          Start a conversation
+        </button>
+        <span
+          role="status"
+          className={`inline-flex min-h-[36px] items-center gap-2 rounded-full px-3 text-xs font-bold uppercase tracking-wide ${
+            interpreterActive
+              ? "bg-amber-400 text-slate-950"
+              : rtStatus === "admitted"
+                ? "bg-emerald-500 text-slate-950"
+                : liveToggleOn && apiStatus?.liveConfigured && rtStatus !== "error" && rtStatus !== "idle"
+                  ? "bg-sky-500 text-slate-950"
+                  : "bg-slate-800 text-slate-100 ring-1 ring-slate-600"
+          }`}
+        >
+          {interpreterActive
+            ? "Interpreter requested"
+            : rtStatus === "admitted"
+              ? "Live"
+              : liveToggleOn && apiStatus?.liveConfigured && rtStatus !== "error" && rtStatus !== "idle"
+                ? "Connecting"
+                : "Demo · Sample replay"}
+        </span>
+      </div>
       <div className="mt-4 rounded-2xl border border-slate-800/80 bg-slate-950/70 px-4 py-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2">
@@ -1361,9 +1759,10 @@ export function KioskApp() {
                   key={sc.id}
                   type="button"
                   onClick={() => runSampleScenario(sc)}
+                  aria-pressed={isCurrent}
                   className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-semibold transition ${
                     isCurrent
-                      ? "border-sky-400 bg-sky-500/20 text-white"
+                      ? "border-sky-300 bg-sky-400 text-slate-950 ring-2 ring-sky-200/70 shadow"
                       : "border-slate-800 bg-slate-900/80 text-slate-300 hover:border-slate-600 hover:text-white"
                   }`}
                 >
@@ -1417,9 +1816,8 @@ export function KioskApp() {
       {/* Honest Footer */}
       <footer className="mt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-900 pt-3 text-xs text-slate-400">
         <span>
-          DeskSign · Built for the Sign-Speak IRIS 5 Hackathon · Powered by Sign-Speak{" "}
-          <code>/v1/realtime/calls</code>, <code>/v1/sign/translations</code>,{" "}
-          <code>/v1/sign/generations</code> &amp; <code>/v1/audio/speech</code>.
+          DeskSign · Built for the Sign-Speak IRIS 5 Hackathon · Powered by Sign-Speak sign
+          language recognition, signing avatars, and speech.
         </span>
         <span>
           AI sign translation assists check-in only — use 1-tap Certified VRI for medical, legal, or

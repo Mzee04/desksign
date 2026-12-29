@@ -15,7 +15,7 @@ export const SAMPLE_SCENARIOS: SampleScenario[] = [
       "Missed connection to Chicago O'Hare (ORD). Shows iris.5.glimpse interim captions, Confirm-before-speak inline edit (Gate B40 -> Gate B14), and pre-cached staff ASL reply.",
     highlightFeature: "Inline edit in Confirm-before-speak gate",
     consentNote:
-      "SAMPLE REPLAY · Consented scripted scenario simulating Sign-Speak /v1 WebRTC events (no third-party video).",
+      "SAMPLE REPLAY · Scripted scenario simulating Sign-Speak /v1 WebRTC events (no third-party video).",
     steps: [
       {
         delayMs: 350,
@@ -108,7 +108,7 @@ export const SAMPLE_SCENARIOS: SampleScenario[] = [
       "Late check-in requesting a visual fire-alarm & vibrating pillow-shaker kit. Shows sub-second iris.5.glimpse recognition, instant Confirm & Speak, and staff ASL prompt.",
     highlightFeature: "Fast 0.86s glimpse flow + pre-cached ASL prompt",
     consentNote:
-      "SAMPLE REPLAY · Consented scripted scenario simulating Sign-Speak /v1 WebRTC events (no third-party video).",
+      "SAMPLE REPLAY · Scripted scenario simulating Sign-Speak /v1 WebRTC events (no third-party video).",
     steps: [
       {
         delayMs: 300,
@@ -160,7 +160,7 @@ export const SAMPLE_SCENARIOS: SampleScenario[] = [
       "Urgent-care check-in with penicillin allergy. Recognition returns 0.58 confidence — Confirm-before-speak blocks auto-voicing and surfaces 1-tap Certified Medical VRI.",
     highlightFeature: "Low-confidence safety block + 1-tap Certified VRI",
     consentNote:
-      "SAMPLE REPLAY · Consented scripted scenario simulating Sign-Speak /v1 WebRTC events (no third-party video).",
+      "SAMPLE REPLAY · Scripted scenario simulating Sign-Speak /v1 WebRTC events (no third-party video).",
     steps: [
       {
         delayMs: 350,

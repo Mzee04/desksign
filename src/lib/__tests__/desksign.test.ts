@@ -48,7 +48,7 @@ describe("Venue Hint Packs & Pre-Cached ASL Prompts", () => {
   });
 });
 
-describe("3 Consented 1-Click Sample Scenarios", () => {
+describe("3 Scripted 1-Click Sample Scenarios", () => {
   it("ships 3 distinct scenarios with clearly labelled sample replay notes and valid prompt references", () => {
     expect(SAMPLE_SCENARIOS.length).toBe(3);
     for (const sc of SAMPLE_SCENARIOS) {
@@ -233,7 +233,11 @@ describe("Sign-Speak /v1 Server Client & WebRTC Helpers", () => {
       mockFetch
     );
     expect(second.cached).toBe(true);
-    expect(mockFetch).toHaveBeenCalledTimes(1);
+    // Cache hit re-reads the job so the returned video URL is freshly signed.
+    expect(mockFetch).toHaveBeenCalledTimes(2);
+    expect(String((mockFetch as unknown as { mock: { calls: unknown[][] } }).mock.calls[1][0])).toContain(
+      "/sign/generations/slggen_001"
+    );
 
     if (originalKey) process.env.SIGN_SPEAK_API_KEY = originalKey;
   });
