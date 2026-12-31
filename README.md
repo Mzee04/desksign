@@ -2,6 +2,8 @@
 
 **Live app:** [https://desksign.vercel.app](https://desksign.vercel.app)
 
+**Demo video:** [https://youtu.be/z2DQTc2kRMs](https://youtu.be/z2DQTc2kRMs)
+
 ![DeskSign split-screen kiosk running the Airport sample scenario](docs/desksign-screenshot.png)
 
 **DeskSign** is a split-screen walk-up front-desk accessibility kiosk for **airports, hotels, clinics, and retail service counters**, built for the **Sign-Speak IRIS 5 Hackathon** on the Sign-Speak `/v1` API.
