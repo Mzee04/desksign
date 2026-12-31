@@ -36,8 +36,7 @@ export function HintPackDrawer({ open, venue, onClose }: HintPackDrawerProps) {
                 Venue Hint Pack · {venue.name}
               </h2>
               <p className="text-xs text-slate-400">
-                Sent to Sign-Speak <code>POST /v1/sign/translations</code> (<code>hint</code>) &amp;{" "}
-                <code>/v1/realtime/client_secrets</code> (<code>asr.hint</code>)
+                Sent to Sign-Speak <code>POST /v1/realtime/client_secrets</code> (<code>asr.hint</code>) for staff speech captions.
               </p>
             </div>
           </div>

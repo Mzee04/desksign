@@ -5,6 +5,7 @@ import type {
   VenueId,
 } from "./types";
 import { getVenuePack } from "./venues";
+import { cacheSpeech, consumeDailyBudget, getCachedSpeech } from "./daily-budget";
 
 const DEFAULT_API_BASE = "https://api.sign-speak.com/v1";
 
@@ -200,6 +201,8 @@ export async function mintRealtimeClientSecret(
     ...(betaHeader ? { "Sign-Speak-Beta": betaHeader } : {}),
   });
 
+  authHeaders();
+  consumeDailyBudget();
   const res = await fetchImpl(`${getApiBase()}/realtime/client_secrets`, {
     method: "POST",
     headers,
@@ -208,83 +211,6 @@ export async function mintRealtimeClientSecret(
 
   if (!res.ok) throw await parseError(res);
   return (await res.json()) as RealtimeClientSecretResponse;
-}
-
-export async function uploadSignVideoFile(
-  file: Blob,
-  filename: string,
-  fetchImpl: typeof fetch = fetch
-): Promise<{ id: string; status: string }> {
-  // Per Sign-Speak /v1/files docs: "Send the purpose part before the file part;
-  // a request with file first gets 400 before any bytes are stored."
-  const form = new FormData();
-  form.append("purpose", "input");
-  form.append("file", file, filename);
-
-  const res = await fetchImpl(`${getApiBase()}/files`, {
-    method: "POST",
-    headers: authHeaders(),
-    body: form,
-  });
-
-  if (!res.ok) throw await parseError(res);
-  let uploaded = (await res.json()) as { id: string; status: string };
-  // Uploads come back as "processing" while Sign-Speak checks the media; a
-  // translation that references a file that isn't "ready" gets 409 file_not_ready.
-  const deadline = Date.now() + 30_000;
-  while (uploaded.status === "processing" && Date.now() < deadline) {
-    await new Promise((r) => setTimeout(r, 1000));
-    const poll = await fetchImpl(`${getApiBase()}/files/${encodeURIComponent(uploaded.id)}`, {
-      method: "GET",
-      headers: authHeaders(),
-    });
-    if (!poll.ok) throw await parseError(poll);
-    uploaded = (await poll.json()) as { id: string; status: string };
-  }
-  return uploaded;
-}
-
-export async function createSignTranslation(
-  options: {
-    venueId: VenueId;
-    model?: SignSpeakRecognitionModel;
-    input: { url: string } | { file_id: string };
-    customHint?: string;
-  },
-  fetchImpl: typeof fetch = fetch
-): Promise<Record<string, unknown>> {
-  const venue = getVenuePack(options.venueId);
-  const payload = {
-    model: options.model ?? "iris.5.glance",
-    input: options.input,
-    hint: options.customHint?.trim() || venue.hintString,
-    response_format: "json",
-    metadata: {
-      app: "desksign",
-      venue: venue.id,
-    },
-  };
-
-  const res = await fetchImpl(`${getApiBase()}/sign/translations`, {
-    method: "POST",
-    headers: authHeaders({ "Content-Type": "application/json" }),
-    body: JSON.stringify(payload),
-  });
-
-  if (!res.ok) throw await parseError(res);
-  return (await res.json()) as Record<string, unknown>;
-}
-
-export async function getSignTranslation(
-  id: string,
-  fetchImpl: typeof fetch = fetch
-): Promise<Record<string, unknown>> {
-  const res = await fetchImpl(`${getApiBase()}/sign/translations/${encodeURIComponent(id)}`, {
-    method: "GET",
-    headers: authHeaders(),
-  });
-  if (!res.ok) throw await parseError(res);
-  return (await res.json()) as Record<string, unknown>;
 }
 
 // In-memory pre-cached staff ASL prompt generations keyed by venue:promptId:avatar:text.
@@ -354,6 +280,8 @@ export async function createOrGetSignGeneration(
     }
   }
 
+  authHeaders();
+  consumeDailyBudget();
   const res = await fetchImpl(`${getApiBase()}/sign/generations`, {
     method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
@@ -402,6 +330,11 @@ export async function synthesizeSpeech(
   },
   fetchImpl: typeof fetch = fetch
 ): Promise<ArrayBuffer> {
+  authHeaders();
+  const cacheKey = JSON.stringify([options.voice ?? "default-female", options.input]);
+  const cached = getCachedSpeech(cacheKey);
+  if (cached) return cached;
+  consumeDailyBudget();
   const res = await fetchImpl(`${getApiBase()}/audio/speech`, {
     method: "POST",
     headers: authHeaders({ "Content-Type": "application/json" }),
@@ -412,5 +345,7 @@ export async function synthesizeSpeech(
     }),
   });
   if (!res.ok) throw await parseError(res);
-  return await res.arrayBuffer();
+  const audio = await res.arrayBuffer();
+  cacheSpeech(cacheKey, audio);
+  return audio;
 }

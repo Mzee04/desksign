@@ -10,7 +10,7 @@ Instead of forcing Deaf and Hard-of-Hearing visitors to pass sticky notes across
 
 1. **Confirm-Before-Speak Gate (Deaf-side agency):** Recognized ASL captions are not spoken or sent to staff until the guest taps **Confirm & Speak to Staff** (or edit a fingerspelled number/word inline, or discard and re-sign). Staff never hears an unapproved misrecognition.
 2. **Pre-Cached Staff ASL Prompts (`slg.3.md`):** Six one-tap front-desk prompts per venue (boarding pass, ADA visual-alarm kit, allergy chart flag, refund timeline, etc.) plus custom staff replies streamed via WebRTC `slg.render` or cached server-side via `POST /v1/sign/generations`.
-3. **Venue-Specific Hint Packs:** Curated domain vocabularies for Airport, Hotel, Clinic, and Retail sent to `POST /v1/sign/translations` (`hint`) and `POST /v1/realtime/client_secrets` (`asr.hint`), plus `metadata: { kiosk: true, venue }` for Sign-Speak's waiting-room priority policy.
+3. **Venue-Specific Hint Packs:** Curated domain vocabularies for Airport, Hotel, Clinic, and Retail sent to `POST /v1/realtime/client_secrets` (`asr.hint`) for staff speech captions, plus `metadata: { kiosk: true, venue }` for Sign-Speak's waiting-room priority policy.
 4. **1-Tap Interpreter Request:** Always visible in the top bar and proactively surfaced whenever relative confidence falls below `0.65` or in clinical settings. Requesting an interpreter pauses AI recognition and shows staff a clear alert: "Interpreter requested. Staff, please call your VRI provider now." DeskSign does not place the call itself; the listed provider links open provider websites only.
 5. **Zero-Setup 60-Second Proof (3 Scripted 1-Click Scenarios) + Live `iris.5.glimpse` WebRTC Toggle:** Try Airport Rebooking, Hotel + ADA Kit, or Clinic Low-Confidence Catch with one click (no camera or API key needed), or toggle **Live `iris.5.glimpse`** to stream from your webcam over Sign-Speak WebRTC.
 
@@ -23,7 +23,6 @@ All secret-key calls live strictly in Next.js server routes under `src/app/api/s
 | DeskSign Feature | Sign-Speak `/v1` Endpoint | Models / Options Used |
 | --- | --- | --- |
 | Live webcam ASL recognition + staff captions + live avatar | `POST /v1/realtime/client_secrets` → browser `POST /v1/realtime/calls` (WebRTC + RFC 8840 `PATCH` trickle ICE + `sign-speak-events` data channel) | `iris.5.glimpse` (0.86s fastest / interim), `iris.5.glance` (balanced final), `asr.1` (with venue `asr.hint`), `slg` (`default-female`, `480p` live stream), `metadata: { kiosk: true, venue }` |
-| Recorded clip recognition with venue hint pack | `POST /v1/files` (`purpose` before `file`) → `POST /v1/sign/translations` & `GET /v1/sign/translations/{id}` | `iris.5.glance` / `iris.5.glimpse`, venue `hint` string |
 | Pre-cached Staff ASL prompts | `POST /v1/sign/generations` & `GET /v1/sign/generations/{id}` (server caches the generation id by venue, prompt, avatar, and resolved text, and fetches a fresh short-lived video URL on each use; known prompt text is looked up on the server, and staff can fill in details such as room or gate) | `slg.3.md`, `avatar: "default-female"`, `size: "720p"` |
 | Voicing confirmed Deaf-side text to staff | `POST /v1/audio/speech` (synchronous MP3 stream) | `voice: "default-female"` / `"default-male"`, `language: "en"` |
 
@@ -44,6 +43,14 @@ Open [http://localhost:3000](http://localhost:3000).
 1. Register at [sign-speak.com/hackathon](https://www.sign-speak.com/hackathon).
 2. Activate API access at [client.sign-speak.com](https://client.sign-speak.com) with the same email to receive $100 in free hackathon API credits and create a `/v1` secret key (`s8k_sk_...`).
 3. Set `SIGN_SPEAK_API_KEY=s8k_sk_...` in `.env.local` (or in your Vercel project Environment Variables).
+
+## Live API Usage Limit
+
+DeskSign accepts a combined **300 new paid requests per UTC day on each server instance**, across live-session secrets, speech and signing-avatar generation. Set `DESKSIGN_DAILY_REQUEST_LIMIT` on the server to change this limit; `0` disables new paid requests. The counter resets at 00:00 UTC.
+
+Repeated staff prompts reuse cached avatar generations, and repeated speech with the same text and voice reuses cached audio. Cached results remain available after the limit is reached. When the limit is reached, live camera signing returns to sample mode, staff replies fall back to captions, and confirmed guest text falls back to the browser's voice. Judges do not need a passcode or CAPTCHA.
+
+**Limitation:** The counter and caches are in memory on each server instance. Vercel can run several instances, and restarts or new deployments reset the counters, so this is a request limit per instance, not a strict account-wide or dollar spending limit. Sessions that have already started can continue until closed. A shared store and a credit limit on the Sign-Speak key itself are needed for an account-wide cap.
 
 ### Tests & Verification
 ```bash

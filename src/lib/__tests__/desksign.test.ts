@@ -15,11 +15,10 @@ import {
   buildRealtimeSessionPayload,
   clearPromptCache,
   createOrGetSignGeneration,
-  createSignTranslation,
   getCachedPromptCount,
   isLiveConfigured,
+  mintRealtimeClientSecret,
   SignSpeakConfigError,
-  uploadSignVideoFile,
 } from "../signspeak-server";
 import { buildTrickleIceSdpFragment } from "../signspeak-webrtc";
 import { getVenuePack, VENUE_LIST, VENUE_PACKS } from "../venues";
@@ -155,12 +154,9 @@ describe("Sign-Speak /v1 Server Client & WebRTC Helpers", () => {
 
   it("reports keyless mode cleanly and throws SignSpeakConfigError when key is absent", async () => {
     expect(isLiveConfigured()).toBe(false);
-    await expect(
-      createSignTranslation({
-        venueId: "airport",
-        input: { url: "https://example.com/sign.mp4" },
-      })
-    ).rejects.toBeInstanceOf(SignSpeakConfigError);
+    await expect(mintRealtimeClientSecret({ venueId: "airport" })).rejects.toBeInstanceOf(
+      SignSpeakConfigError
+    );
   });
 
   it("builds valid /v1/realtime/client_secrets payload with kiosk priority metadata and venue asr.hint", () => {
@@ -180,33 +176,6 @@ describe("Sign-Speak /v1 Server Client & WebRTC Helpers", () => {
       app: "desksign",
     });
     expect(betaHeader).toBe("slr-continuous, sign-activity-detection");
-  });
-
-  it("sends purpose BEFORE file on POST /v1/files per Sign-Speak API requirement", async () => {
-    process.env.SIGN_SPEAK_API_KEY = "s8k_sk_test_only";
-    let capturedForm: FormData | null = null;
-    const mockFetch = vi.fn(async (_url: unknown, init?: RequestInit) => {
-      capturedForm = init?.body as FormData;
-      return new Response(JSON.stringify({ id: "file_123", status: "ready" }), {
-        status: 201,
-        headers: { "Content-Type": "application/json" },
-      });
-    }) as unknown as typeof fetch;
-
-    const res = await uploadSignVideoFile(
-      new Blob(["fake-video"], { type: "video/webm" }),
-      "clip.webm",
-      mockFetch
-    );
-    expect(res.id).toBe("file_123");
-    expect(capturedForm).not.toBeNull();
-    const keys = Array.from(capturedForm!.keys());
-    expect(keys[0]).toBe("purpose");
-    expect(keys[1]).toBe("file");
-    // Sign-Speak accepts only "input" or "fine_tune" as purpose.
-    expect(capturedForm!.get("purpose")).toBe("input");
-
-    if (originalKey) process.env.SIGN_SPEAK_API_KEY = originalKey;
   });
 
   it("caches pre-generated staff ASL prompts by venue:promptId:avatar", async () => {

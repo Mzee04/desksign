@@ -1,3 +1,9 @@
+import {
+  DailyBudgetError,
+  dailyBudgetResponse,
+  invalidBodyResponse,
+  parseJsonObject,
+} from "@/lib/daily-budget";
 import { NextResponse } from "next/server";
 import { enforceRateLimit } from "@/lib/rate-limit";
 import {
@@ -12,7 +18,9 @@ export async function POST(request: Request) {
   const limited = enforceRateLimit(request, "generations");
   if (limited) return limited;
   try {
-    const body = (await request.json().catch(() => ({}))) as {
+    const parsedBody = await parseJsonObject(request);
+    if (!parsedBody) return invalidBodyResponse();
+    const body = parsedBody as {
       venueId?: VenueId;
       promptId?: string;
       text?: string;
@@ -45,6 +53,9 @@ export async function POST(request: Request) {
     });
     return NextResponse.json({ ...result, text }, { status: result.cached ? 200 : 202 });
   } catch (err) {
+    if (err instanceof DailyBudgetError) {
+      return dailyBudgetResponse(err);
+    }
     if (err instanceof SignSpeakConfigError) {
       return NextResponse.json(
         { error: { code: err.code, message: err.message } },

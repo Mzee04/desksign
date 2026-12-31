@@ -13,7 +13,6 @@ export const RATE_LIMITS = {
   secret: 10,
   speech: 30,
   generations: 40,
-  translations: 10,
 } as const;
 
 export function clientIp(request: Request): string {

@@ -154,6 +154,10 @@ export function KioskApp() {
   const remoteAvatarStreamRef = useRef<MediaStream | null>(null);
   const interpreterActiveRef = useRef(false);
   const confirmBarRef = useRef<HTMLDivElement | null>(null);
+  const [deskResetCount, setDeskResetCount] = useState(0);
+  const speechRunRef = useRef(0);
+  const speechRequestsRef = useRef(new Set<AbortController>());
+  const speechAudioRef = useRef(new Map<HTMLAudioElement, string>());
 
   const venue = useMemo(() => getVenuePack(venueId), [venueId]);
   const vriRecommendation = useMemo(
@@ -225,6 +229,22 @@ export function KioskApp() {
     }
   }, []);
 
+  const stopSpeech = useCallback(() => {
+    speechRunRef.current += 1;
+    for (const controller of speechRequestsRef.current) controller.abort();
+    speechRequestsRef.current.clear();
+    for (const [audio, url] of speechAudioRef.current) {
+      audio.onended = null;
+      audio.pause();
+      audio.removeAttribute("src");
+      URL.revokeObjectURL(url);
+    }
+    speechAudioRef.current.clear();
+    if (typeof window !== "undefined" && "speechSynthesis" in window) {
+      window.speechSynthesis.cancel();
+    }
+  }, []);
+
   const stopLiveSession = useCallback(async () => {
     // Any start still waiting on the key, the camera prompt, or the connection is now stale.
     invalidateGeneration(liveGenRef.current);
@@ -250,9 +270,10 @@ export function KioskApp() {
   useEffect(() => {
     return () => {
       clearScenarioTimers();
+      stopSpeech();
       void webrtcRef.current?.disconnect();
     };
-  }, [clearScenarioTimers]);
+  }, [clearScenarioTimers, stopSpeech]);
 
   const startLiveWebRTC = useCallback(async () => {
     if (interpreterActiveRef.current) {
@@ -263,6 +284,12 @@ export function KioskApp() {
     }
     const gen = nextGeneration(liveGenRef.current);
     const stillCurrent = () => isCurrentGeneration(liveGenRef.current, gen);
+    clearScenarioTimers();
+    setGate((prev) =>
+      prev.pending?.source === "sample-replay" ? { ...prev, pending: null } : prev
+    );
+    setActiveScenarioId(null);
+    setHighlightedPromptId(null);
     setLiveError(null);
     setLiveToggleOn(true);
 
@@ -292,8 +319,17 @@ export function KioskApp() {
 
       if (!res.ok) {
         const err = (await res.json().catch(() => ({}))) as {
-          error?: { message?: string };
+          error?: { message?: string; code?: string };
         };
+        if (err.error?.code === "daily_limit_reached") {
+          if (!stillCurrent()) return;
+          void stopLiveSession();
+          setLiveError(
+            err.error.message ||
+              "DeskSign has reached its daily limit for live Sign-Speak use. Sample scenarios are still available."
+          );
+          return;
+        }
         throw new Error(err.error?.message || `HTTP ${res.status}`);
       }
 
@@ -318,6 +354,7 @@ export function KioskApp() {
 
       const client = new SignSpeakWebRTCClient({
         onStatus: (status, detail, queuePos) => {
+          if (!stillCurrent()) return;
           setRtStatus(status);
           if (detail) setRtDetail(detail);
           setRtQueuePos(queuePos ?? null);
@@ -388,21 +425,41 @@ export function KioskApp() {
           void remoteAvatarVideoRef.current.play?.().catch(() => {});
         }
       },
-        onUsageUpdate: (sec) => setRtUsageSec(sec),
-        onError: (msg) => setLiveError(msg),
+        onUsageUpdate: (sec) => {
+          if (stillCurrent()) setRtUsageSec(sec);
+        },
+        onError: (msg) => {
+          if (stillCurrent()) setLiveError(msg);
+        },
+        onEnded: () => {
+          if (!stillCurrent()) return;
+          webrtcRef.current = null;
+          releaseLocalStream();
+          remoteAvatarStreamRef.current = null;
+          setHasRemoteAvatar(false);
+          setIsSigningLive(false);
+          setGate((prev) =>
+            prev.pending?.source === "live-webrtc" && !prev.pending.isFinal
+              ? { ...prev, pending: null }
+              : prev
+          );
+        },
       });
 
       webrtcRef.current = client;
       await client.connect(secret, stream, apiStatus.apiBase);
     } catch (err) {
       if (!stillCurrent()) return;
+      const client = webrtcRef.current;
+      webrtcRef.current = null;
+      void client?.disconnect();
       releaseLocalStream();
       const msg = err instanceof Error ? err.message : "Failed to start WebRTC session";
       setLiveError(msg);
       setRtStatus("error");
       setRtDetail(msg);
     }
-  }, [apiStatus, selectedModel, venue.name, venueId, releaseLocalStream]);
+  }, [apiStatus, selectedModel, venue.name, venueId, releaseLocalStream, clearScenarioTimers, stopLiveSession]);
 
   // Attach the live avatar stream when its player mounts (it may have arrived earlier).
   const attachRemoteAvatar = useCallback((el: HTMLVideoElement | null) => {
@@ -440,10 +497,10 @@ export function KioskApp() {
   const runSampleScenario = useCallback(
     (scenario: SampleScenario) => {
       clearScenarioTimers();
-      // A sample scenario is a demo: stop any live camera session first.
-      if (liveToggleOn || webrtcRef.current || localStreamRef.current) {
-        void stopLiveSession();
-      }
+      // A sample scenario is a demo: always stop any live or starting camera session.
+      void stopLiveSession();
+      stopSpeech();
+      setLiveError(null);
       invalidateGeneration(deskSessionRef.current);
       replySeqRef.current += 1;
       setInterpreterActive(false);
@@ -493,41 +550,63 @@ export function KioskApp() {
         scenarioTimersRef.current.push(timer);
       });
     },
-    [clearScenarioTimers]
+    [clearScenarioTimers, stopLiveSession, stopSpeech]
   );
 
   const speakConfirmedText = useCallback(
     async (text: string) => {
+      stopSpeech();
+      const run = speechRunRef.current;
+      const current = () => speechRunRef.current === run;
       setSpeechNotice(null);
       let liveFailure: string | null = null;
       if (apiStatus?.liveConfigured) {
+        const controller = new AbortController();
+        speechRequestsRef.current.add(controller);
         try {
           const res = await fetch("/api/sign-speak/speech", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
             body: JSON.stringify({ input: text, voice: "default-female" }),
+            signal: controller.signal,
           });
+          if (!current()) return;
           if (res.ok) {
             const blob = await res.blob();
+            if (!current()) return;
             const url = URL.createObjectURL(blob);
             const audio = new Audio(url);
-            audio.onended = () => URL.revokeObjectURL(url);
+            speechAudioRef.current.set(audio, url);
+            audio.onended = () => {
+              speechAudioRef.current.delete(audio);
+              URL.revokeObjectURL(url);
+            };
             await audio.play();
+            if (!current()) return;
             setSpeechNotice("Spoken aloud with the Sign-Speak voice");
             return;
           }
           const err = (await res.json().catch(() => ({}))) as {
             error?: { code?: string; message?: string };
           };
-          liveFailure =
-            err.error?.code === "insufficient_credits"
-              ? "Sign-Speak speech unavailable: the account has no API credits left."
-              : `Sign-Speak speech unavailable (${err.error?.message || `HTTP ${res.status}`}).`;
+          if (!current()) return;
+          if (err.error?.code === "daily_limit_reached") {
+            liveFailure = err.error.message || "DeskSign has reached its daily limit for live Sign-Speak use.";
+          } else {
+            liveFailure =
+              err.error?.code === "insufficient_credits"
+                ? "Sign-Speak speech unavailable: the account has no API credits left."
+                : `Sign-Speak speech unavailable (${err.error?.message || `HTTP ${res.status}`}).`;
+          }
         } catch {
+          if (!current()) return;
           liveFailure = "Sign-Speak speech unavailable (network error).";
+        } finally {
+          speechRequestsRef.current.delete(controller);
         }
       }
 
+      if (!current()) return;
       if (typeof window !== "undefined" && "speechSynthesis" in window) {
         try {
           window.speechSynthesis.cancel();
@@ -550,7 +629,7 @@ export function KioskApp() {
           : "Confirmed & displayed on Staff screen"
       );
     },
-    [apiStatus?.liveConfigured]
+    [apiStatus?.liveConfigured, stopSpeech]
   );
 
   const handleConfirmSpeak = (speakAloud: boolean) => {
@@ -631,7 +710,9 @@ export function KioskApp() {
         });
       };
       const failureReason = (status: number, code?: string, message?: string) =>
-        code === "insufficient_credits"
+        code === "daily_limit_reached"
+          ? message || "DeskSign has reached its daily limit for live Sign-Speak use."
+          : code === "insufficient_credits"
           ? "Sign-Speak avatar unavailable: the account has no API credits left."
           : `Sign-Speak avatar unavailable (${message || `HTTP ${status}`}).`;
 
@@ -853,6 +934,10 @@ export function KioskApp() {
 
   const handleResetDesk = () => {
     clearScenarioTimers();
+    stopSpeech();
+    setDeskResetCount((count) => count + 1);
+    setStaffReplyInput("");
+    setPromptFieldEdits({});
     // Stop the camera and invalidate anything still loading for the previous guest.
     void stopLiveSession();
     invalidateGeneration(deskSessionRef.current);
@@ -1075,11 +1160,7 @@ export function KioskApp() {
 
           {staffSpeechCaption && (
             <div
-              className={`
-                highContrast
-                  ? "mt-3 rounded-lg border border-yellow-300 bg-black p-3 text-yellow-300"
-                  : "mt-3 rounded-lg border border-indigo-400/40 bg-indigo-500/10 p-3 text-white"
-              }`}
+              className={highContrast ? "mt-3 rounded-lg border border-yellow-300 bg-black p-3 text-yellow-300" : "mt-3 rounded-lg border border-indigo-400/40 bg-indigo-500/10 p-3 text-white"}
               aria-live="polite"
             >
               <p className="text-xs font-semibold uppercase tracking-wider opacity-80">
@@ -1139,11 +1220,7 @@ export function KioskApp() {
 
               {/* Captions stay visible next to any avatar video. */}
               <div
-                className={`
-                  highContrast
-                    ? "rounded-lg border-2 border-yellow-300 bg-black p-4"
-                    : "rounded-lg border border-teal-500/30 bg-gradient-to-br from-slate-900 via-[#0d1d2d] to-slate-900 p-4"
-                }`}
+                className={highContrast ? "rounded-lg border-2 border-yellow-300 bg-black p-4" : "rounded-lg border border-teal-500/30 bg-gradient-to-br from-slate-900 via-[#0d1d2d] to-slate-900 p-4"}
               >
                 <p
                   className={`font-semibold ${highContrast ? "text-yellow-300" : "text-white"} ${CAPTION_SIZE_CLASS[fontScale]}`}
@@ -1826,6 +1903,7 @@ export function KioskApp() {
       </footer>
 
       <InterpreterModal
+        key={deskResetCount}
         open={vriModalOpen}
         venue={venue}
         history={gate.history}

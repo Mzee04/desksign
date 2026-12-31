@@ -73,6 +73,7 @@ export interface SignSpeakRealtimeCallbacks {
   onSlgStream?: (stream: MediaStream) => void;
   onUsageUpdate?: (inputSeconds: number) => void;
   onError: (message: string) => void;
+  onEnded?: () => void;
 }
 
 export class SignSpeakWebRTCClient {
@@ -83,6 +84,8 @@ export class SignSpeakWebRTCClient {
   private clientSecret: string | null = null;
   private pendingCandidates: Array<RTCIceCandidate | null> = [];
   private callbacks: SignSpeakRealtimeCallbacks;
+  private closed = false;
+  private disconnectTimer: ReturnType<typeof setTimeout> | null = null;
 
   constructor(callbacks: SignSpeakRealtimeCallbacks) {
     this.callbacks = callbacks;
@@ -93,8 +96,13 @@ export class SignSpeakWebRTCClient {
     stream: MediaStream,
     apiBase = "https://api.sign-speak.com/v1"
   ): Promise<void> {
+    if (this.isClosed()) {
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
     this.localStream = stream;
-    this.clientSecret = secretPayload.client_secret.value;
+    const clientSecret = secretPayload.client_secret.value;
+    this.clientSecret = clientSecret;
     this.callbacks.onStatus("connecting", "Opening WebRTC peer connection…");
 
     const pc = new RTCPeerConnection({
@@ -105,6 +113,7 @@ export class SignSpeakWebRTCClient {
     const events = pc.createDataChannel("sign-speak-events");
     this.eventsChannel = events;
     events.onmessage = (e) => {
+      if (this.isClosed()) return;
       try {
         this.handleServerEvent(JSON.parse(String(e.data)));
       } catch {
@@ -113,8 +122,29 @@ export class SignSpeakWebRTCClient {
     };
 
     pc.ontrack = (evt) => {
-      if (evt.streams[0] && this.callbacks.onSlgStream) {
+      if (!this.isClosed() && evt.streams[0] && this.callbacks.onSlgStream) {
         this.callbacks.onSlgStream(evt.streams[0]);
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      if (this.isClosed()) return;
+      const state = pc.connectionState;
+      if (state === "failed" || state === "closed") {
+        this.endSession("Live connection lost. Start live camera signing again or use a sample scenario.", true);
+      } else if (state === "disconnected") {
+        // A brief disconnection can recover; close the session if it does not.
+        if (this.disconnectTimer === null) {
+          this.disconnectTimer = setTimeout(() => {
+            this.disconnectTimer = null;
+            if (!this.isClosed() && pc.connectionState !== "connected") {
+              this.endSession("Live connection lost. Start live camera signing again or use a sample scenario.", true);
+            }
+          }, 5000);
+        }
+      } else if (state === "connected" && this.disconnectTimer !== null) {
+        clearTimeout(this.disconnectTimer);
+        this.disconnectTimer = null;
       }
     };
 
@@ -128,6 +158,7 @@ export class SignSpeakWebRTCClient {
     stream.getVideoTracks().forEach((t) => pc.addTrack(t, stream));
 
     pc.onicecandidate = ({ candidate }) => {
+      if (this.isClosed()) return;
       this.pendingCandidates.push(candidate);
       if (this.callUrl) {
         void this.trickleIce();
@@ -135,16 +166,33 @@ export class SignSpeakWebRTCClient {
     };
 
     const offer = await pc.createOffer();
+    if (this.isClosed()) return;
     await pc.setLocalDescription(offer);
+    if (this.isClosed()) return;
 
     const res = await fetch(`${apiBase.replace(/\/+$/, "")}/realtime/calls`, {
       method: "POST",
       headers: {
-        Authorization: `Bearer ${this.clientSecret}`,
+        Authorization: `Bearer ${clientSecret}`,
         "Content-Type": "application/sdp",
       },
       body: pc.localDescription?.sdp ?? offer.sdp ?? "",
     });
+
+    const locationHeader = res.headers.get("Location");
+    const callUrl =
+      res.status === 201 && locationHeader
+        ? new URL(locationHeader, new URL(apiBase).origin).toString()
+        : null;
+
+    // The user may have closed live mode while the call was opening.
+    if (this.isClosed()) {
+      if (callUrl) {
+        // Disconnecting the last peer connection also ends a call, but delete it explicitly.
+        await this.hangUp(callUrl, clientSecret);
+      }
+      return;
+    }
 
     if (res.status !== 201) {
       let detail = `HTTP ${res.status}`;
@@ -154,21 +202,40 @@ export class SignSpeakWebRTCClient {
       } catch {
         // keep status
       }
-      this.callbacks.onStatus("error", detail);
-      this.callbacks.onError(detail);
-      await this.disconnect();
+      if (this.isClosed()) return;
+      this.endSession(detail, true);
       return;
     }
 
-    const locationHeader = res.headers.get("Location");
-    if (locationHeader) {
-      const origin = new URL(apiBase).origin;
-      this.callUrl = new URL(locationHeader, origin).toString();
-    }
-
+    this.callUrl = callUrl;
     const answerSdp = await res.text();
+    if (this.isClosed()) return;
     await pc.setRemoteDescription({ type: "answer", sdp: answerSdp });
+    if (this.isClosed()) return;
     await this.trickleIce();
+  }
+
+  private isClosed(): boolean {
+    return this.closed;
+  }
+
+  private async hangUp(callUrl: string, clientSecret: string): Promise<void> {
+    try {
+      await fetch(callUrl, {
+        method: "DELETE",
+        headers: { Authorization: `Bearer ${clientSecret}` },
+      });
+    } catch {
+      // Ignore hangup network errors
+    }
+  }
+
+  private endSession(message: string, error: boolean): void {
+    if (this.isClosed()) return;
+    void this.disconnect();
+    if (error) this.callbacks.onError(message);
+    this.callbacks.onStatus(error ? "error" : "closed", message);
+    this.callbacks.onEnded?.();
   }
 
   private async trickleIce(): Promise<void> {
@@ -258,12 +325,16 @@ export class SignSpeakWebRTCClient {
       case "error": {
         const err = evt.error as { message?: string; fatal?: boolean } | undefined;
         const msg = err?.message || "Real-time session error";
-        this.callbacks.onError(msg);
         if (err?.fatal) {
-          this.callbacks.onStatus("error", msg);
+          this.endSession(msg, true);
+        } else {
+          this.callbacks.onError(msg);
         }
         break;
       }
+      case "session.ended":
+        this.endSession("Live session ended.", false);
+        break;
     }
   }
 
@@ -293,24 +364,37 @@ export class SignSpeakWebRTCClient {
   }
 
   async disconnect(): Promise<void> {
-    if (this.callUrl && this.clientSecret) {
-      try {
-        await fetch(this.callUrl, {
-          method: "DELETE",
-          headers: { Authorization: `Bearer ${this.clientSecret}` },
-        });
-      } catch {
-        // Ignore hangup network errors
-      }
+    if (this.isClosed()) return;
+    this.closed = true;
+    if (this.disconnectTimer !== null) {
+      clearTimeout(this.disconnectTimer);
+      this.disconnectTimer = null;
     }
-    this.eventsChannel?.close();
-    this.pc?.close();
+    const callUrl = this.callUrl;
+    const clientSecret = this.clientSecret;
+
+    // Release the camera and microphone immediately, before waiting for the server.
     this.localStream?.getTracks().forEach((t) => t.stop());
+    if (this.eventsChannel) {
+      this.eventsChannel.onmessage = null;
+      this.eventsChannel.close();
+    }
+    if (this.pc) {
+      this.pc.onconnectionstatechange = null;
+      this.pc.ontrack = null;
+      this.pc.onicecandidate = null;
+      this.pc.close();
+    }
     this.eventsChannel = null;
     this.pc = null;
     this.localStream = null;
     this.callUrl = null;
     this.clientSecret = null;
+    this.pendingCandidates = [];
     this.callbacks.onStatus("closed", "Session ended");
+
+    if (callUrl && clientSecret) {
+      await this.hangUp(callUrl, clientSecret);
+    }
   }
 }
